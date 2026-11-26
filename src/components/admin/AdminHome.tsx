@@ -1,48 +1,59 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { createSession, saveQuiz } from '../../firebase/database';
+import { createSession, saveQuiz, listQuizzes, deleteQuiz } from '../../firebase/database';
 import { sampleQuiz } from '../../data/sample-quiz';
 import { isFirebaseConfigured } from '../../firebase/config';
+import type { Quiz } from '../../types';
+
+const questionCount = (quiz: Quiz) => quiz.rounds.reduce((acc, r) => acc + (r.questions?.length || 0), 0);
 
 export function AdminHome() {
   const navigate = useNavigate();
-  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [quizzes, setQuizzes] = useState<Quiz[] | null>(null);
 
-  const handleCreateGame = async () => {
-    if (!isFirebaseConfigured()) {
-      setError('Firebase is not configured. Please set up your .env.local file.');
-      return;
-    }
+  useEffect(() => {
+    if (!isFirebaseConfigured()) return;
+    listQuizzes()
+      .then(setQuizzes)
+      .catch(() => {
+        setQuizzes([]);
+        setError('Could not load saved quizzes. Check the Firebase database rules.');
+      });
+  }, []);
 
-    setLoading(true);
+  const host = async (quiz: Quiz, save = false) => {
+    setBusy(true);
     setError('');
-
     try {
-      // Save the sample quiz to Firebase
-      await saveQuiz(sampleQuiz);
-
-      // Create a new session
-      const sessionCode = await createSession(sampleQuiz.id);
-
-      // Navigate to the admin lobby
-      navigate(`/admin/${sessionCode}`);
+      if (save) await saveQuiz(quiz);
+      const code = await createSession(quiz.id);
+      navigate(`/admin/${code}`);
     } catch (err) {
       console.error('Failed to create game:', err);
-      setError('Failed to create game. Check your Firebase configuration.');
-      setLoading(false);
+      setError('Failed to create game. Check the Firebase database rules.');
+      setBusy(false);
     }
   };
 
+  const handleDelete = async (quiz: Quiz) => {
+    if (!window.confirm(`Delete "${quiz.name}"? This cannot be undone.`)) return;
+    try {
+      await deleteQuiz(quiz.id);
+      setQuizzes((list) => (list || []).filter((q) => q.id !== quiz.id));
+    } catch {
+      setError('Could not delete that quiz.');
+    }
+  };
+
+  const saved = (quizzes || []).filter((q) => q.id !== sampleQuiz.id);
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-purple-600 to-indigo-700 flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl shadow-xl p-8 max-w-md w-full">
-        <h1 className="text-3xl font-bold text-gray-800 text-center mb-2">
-          Host a Quiz
-        </h1>
-        <p className="text-gray-500 text-center mb-8">
-          Choose how to start your quiz
-        </p>
+    <div className="min-h-screen bg-main flex items-center justify-center p-4">
+      <div className="card p-8 max-w-md w-full">
+        <h1 className="text-3xl font-bold text-gray-900 text-center mb-2">Host a Quiz</h1>
+        <p className="text-gray-500 text-center mb-6">Pick a saved quiz or make a new one</p>
 
         {error && (
           <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-4">
@@ -52,53 +63,72 @@ export function AdminHome() {
 
         {!isFirebaseConfigured() && (
           <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-4 mb-4">
-            <h4 className="font-semibold text-yellow-800 mb-2">Firebase Setup Required</h4>
-            <ol className="text-yellow-700 text-sm space-y-1 list-decimal list-inside">
-              <li>Go to Firebase Console</li>
-              <li>Create a new project</li>
-              <li>Add a web app and copy config</li>
-              <li>Create Realtime Database (test mode)</li>
-              <li>Copy .env.local.example to .env.local</li>
-              <li>Paste your Firebase config values</li>
-              <li>Restart the dev server</li>
-            </ol>
+            <p className="text-yellow-800 text-sm">
+              Firebase is not configured. Copy .env.local.example to .env.local, fill in the values and restart.
+            </p>
           </div>
         )}
 
-        {/* Sample Quiz Option */}
-        <div className="bg-gray-50 rounded-xl p-4 mb-4">
-          <h3 className="font-semibold text-gray-800 mb-1">{sampleQuiz.name}</h3>
-          <p className="text-gray-600 text-sm mb-3">
-            {sampleQuiz.rounds.length} rounds • {' '}
-            {sampleQuiz.rounds.reduce((acc, r) => acc + r.questions.length, 0)} questions
-          </p>
-          <button
-            onClick={handleCreateGame}
-            disabled={loading}
-            className="w-full bg-purple-600 hover:bg-purple-700 disabled:bg-purple-400 text-white font-semibold py-3 rounded-lg transition-colors"
-          >
-            {loading ? 'Creating...' : 'Use Sample Quiz'}
-          </button>
-        </div>
-
-        {/* Create Custom Quiz Option */}
-        <div className="bg-gradient-to-r from-green-50 to-emerald-50 rounded-xl p-4 mb-6 border border-green-200">
-          <h3 className="font-semibold text-gray-800 mb-1">Create Your Own Quiz</h3>
-          <p className="text-gray-600 text-sm mb-3">
-            Build a custom quiz with your own questions
-          </p>
+        <div className="bg-black/5 rounded-xl p-4 mb-4">
+          <h3 className="font-semibold text-gray-900 mb-1">Create Your Own Quiz</h3>
+          <p className="text-gray-600 text-sm mb-3">Type questions in or upload a CSV</p>
           <button
             onClick={() => navigate('/admin/create')}
-            className="w-full bg-green-600 hover:bg-green-700 text-white font-semibold py-3 rounded-lg transition-colors"
+            className="btn btn-go w-full"
           >
             Create New Quiz
           </button>
         </div>
 
-        <button
-          onClick={() => navigate('/')}
-          className="w-full text-gray-500 hover:text-gray-700 font-medium py-2"
-        >
+        <h3 className="font-semibold text-gray-900 mb-2">Saved quizzes</h3>
+        <div className="space-y-2 mb-4 max-h-72 overflow-y-auto">
+          {quizzes === null && isFirebaseConfigured() && <p className="text-gray-400 text-sm">Loading...</p>}
+          {quizzes !== null && saved.length === 0 && (
+            <p className="text-gray-400 text-sm">None yet. Quizzes you create are kept here to host again.</p>
+          )}
+          {saved.map((quiz) => (
+            <div key={quiz.id} className="bg-black/5 rounded-xl p-3 flex items-center gap-2">
+              <div className="flex-1 min-w-0">
+                <p className="font-medium text-gray-900 truncate">{quiz.name}</p>
+                <p className="text-gray-500 text-xs">
+                  {quiz.rounds.length} rounds • {questionCount(quiz)} questions
+                </p>
+              </div>
+              <button
+                onClick={() => host(quiz)}
+                disabled={busy}
+                className="btn btn-accent py-2 px-4"
+              >
+                Host
+              </button>
+              <button
+                onClick={() => handleDelete(quiz)}
+                className="text-gray-400 hover:text-red-600 px-2 py-2"
+                aria-label={`Delete ${quiz.name}`}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="bg-black/5 rounded-xl p-3 mb-6 flex items-center gap-2">
+          <div className="flex-1 min-w-0">
+            <p className="font-medium text-gray-900 truncate">{sampleQuiz.name}</p>
+            <p className="text-gray-500 text-xs">
+              Sample • {sampleQuiz.rounds.length} rounds • {questionCount(sampleQuiz)} questions
+            </p>
+          </div>
+          <button
+            onClick={() => host(sampleQuiz, true)}
+            disabled={busy}
+            className="btn btn-dark py-2 px-4"
+          >
+            Host
+          </button>
+        </div>
+
+        <button onClick={() => navigate('/')} className="w-full text-gray-500 hover:text-gray-700 font-medium py-2">
           ← Back to Home
         </button>
       </div>

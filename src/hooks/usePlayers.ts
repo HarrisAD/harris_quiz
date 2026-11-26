@@ -1,34 +1,18 @@
 import { useState, useEffect } from 'react';
 import { subscribeToPlayers } from '../firebase/database';
-import type { Player } from '../types';
+import type { PlayersMap } from '../types';
 
 export function usePlayers(sessionCode: string | null) {
-  const [players, setPlayers] = useState<Record<string, Player>>({});
+  const [players, setPlayers] = useState<PlayersMap>({});
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!sessionCode) {
-      setPlayers({});
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-
-    const unsubscribe = subscribeToPlayers(sessionCode, (data) => {
+    if (!sessionCode) return;
+    return subscribeToPlayers(sessionCode, (data) => {
       setPlayers(data || {});
       setLoading(false);
     });
-
-    return unsubscribe;
   }, [sessionCode]);
 
-  // Convert to sorted array for leaderboard display
-  const playersList = Object.values(players).sort(
-    (a, b) => b.totalScore - a.totalScore
-  );
-
-  const playerCount = Object.keys(players).length;
-
-  return { players, playersList, playerCount, loading };
+  return { players, playerCount: Object.keys(players).length, loading };
 }

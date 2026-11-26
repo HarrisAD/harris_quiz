@@ -1,77 +1,50 @@
-import type { Player } from '../../types';
+import type { LeaderboardRow } from '../../utils/scoring';
 
 interface LeaderboardProps {
-  players: Player[];
+  rows: LeaderboardRow[]; // already sorted by the score shown
   title?: string;
-  showRoundScore?: number; // round index to show round-specific score
   maxDisplay?: number;
-  highlightPlayerId?: string;
+  highlightId?: string;
 }
 
-export function Leaderboard({
-  players,
-  title = 'Leaderboard',
-  showRoundScore,
-  maxDisplay = 10,
-  highlightPlayerId,
-}: LeaderboardProps) {
-  const displayPlayers = players.slice(0, maxDisplay);
+const MEDALS = ['🥇', '🥈', '🥉'];
 
-  const getMedalEmoji = (index: number) => {
-    switch (index) {
-      case 0:
-        return '🥇';
-      case 1:
-        return '🥈';
-      case 2:
-        return '🥉';
-      default:
-        return `${index + 1}.`;
-    }
-  };
-
-  const getScore = (player: Player) => {
-    if (showRoundScore !== undefined) {
-      return player.scores?.[showRoundScore] || 0;
-    }
-    return player.totalScore || 0;
-  };
+export function Leaderboard({ rows, title = 'Leaderboard', maxDisplay = 12, highlightId }: LeaderboardProps) {
+  const shown = rows.slice(0, maxDisplay);
 
   return (
-    <div className="bg-white/10 backdrop-blur-sm rounded-xl p-6">
-      <h2 className="text-2xl font-bold text-white text-center mb-4">{title}</h2>
+    <div className="panel p-5">
+      <h2 className="text-2xl font-semibold text-center mb-4 text-accent">{title}</h2>
 
-      {displayPlayers.length === 0 ? (
-        <p className="text-white/60 text-center">No players yet</p>
+      {shown.length === 0 ? (
+        <p className="text-white/60 text-center">No teams yet</p>
       ) : (
         <div className="space-y-2">
-          {displayPlayers.map((player, index) => (
+          {shown.map((row, index) => (
             <div
-              key={player.odUserId}
-              className={`flex items-center justify-between p-3 rounded-lg transition-all ${
-                highlightPlayerId === player.odUserId
-                  ? 'bg-yellow-500/30 border-2 border-yellow-400'
+              key={row.id}
+              className={`flex items-center gap-3 px-3 py-2.5 rounded-xl ${
+                highlightId === row.id
+                  ? 'bg-white/25 ring-2 ring-[var(--accent)]'
+                  : index === 0
+                  ? 'bg-white/15'
                   : 'bg-white/5'
-              } ${index < 3 ? 'text-lg font-semibold' : ''}`}
+              } ${index < 3 ? 'text-lg font-bold' : 'font-semibold'}`}
             >
-              <div className="flex items-center gap-3">
-                <span className="w-8 text-center">{getMedalEmoji(index)}</span>
-                <span className="text-white truncate max-w-[150px]">
-                  {player.teamName}
-                </span>
-              </div>
-              <span className="text-white font-mono font-bold">
-                {getScore(player).toLocaleString()}
+              <span className="w-8 text-center shrink-0">{MEDALS[index] ?? index + 1}</span>
+              <span className="text-2xl shrink-0">{row.emoji || '🙂'}</span>
+              <span className="flex-1 truncate">
+                {row.name}
+                {row.joker ? ' 🃏' : ''}
               </span>
+              <span className="font-display tabular-nums">{row.score.toLocaleString()}</span>
             </div>
           ))}
         </div>
       )}
 
-      {players.length > maxDisplay && (
-        <p className="text-white/40 text-center text-sm mt-4">
-          +{players.length - maxDisplay} more teams
-        </p>
+      {rows.length > maxDisplay && (
+        <p className="text-white/50 text-center text-sm mt-3">+{rows.length - maxDisplay} more teams</p>
       )}
     </div>
   );

@@ -1,27 +1,274 @@
 @import "tailwindcss";
 
+/* ---------- Theme ----------
+   Classic is midnight purple. Christmas (utils/theme.ts adds html.christmas)
+   is deep pine and cranberry. Gold is the accent in both. */
 :root {
-  font-family: system-ui, -apple-system, sans-serif;
+  --bg-a: #1b1447;
+  --bg-b: #4a1d96;
+  --glow-1: rgba(168, 85, 247, 0.55);
+  --glow-2: rgba(59, 130, 246, 0.45);
+  --accent: #fbbf24;
+  --accent-dark: #b7791f;
+  --accent-ink: #2a1a00;
+  --paper: #fffaf0;
+  --ink: #1f2937;
+  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+}
+html.christmas {
+  --bg-a: #0a2a1c;
+  --bg-b: #6d1220;
+  --glow-1: rgba(200, 16, 46, 0.5);
+  --glow-2: rgba(22, 128, 72, 0.55);
+  --accent: #f6c453;
 }
 
 body {
   margin: 0;
   min-height: 100vh;
+  background: var(--bg-a);
 }
 
+/* Leave room for the fixed banner so it never covers the last answer */
 #root {
   min-height: 100vh;
+  padding-bottom: 28px;
+}
+
+h1, h2, h3, button, .font-display {
+  font-family: 'Fredoka', 'Nunito', system-ui, sans-serif;
+}
+
+/* ---------- Page backgrounds ---------- */
+.bg-main, .bg-play, .bg-roundend, .bg-final {
+  color: #fff;
+  background:
+    radial-gradient(70vw 50vh at 8% 0%, var(--glow-1), transparent 70%),
+    radial-gradient(60vw 55vh at 100% 100%, var(--glow-2), transparent 70%),
+    linear-gradient(160deg, var(--bg-a), var(--bg-b));
+}
+.bg-roundend { --glow-1: rgba(246, 196, 83, 0.4); }
+.bg-final { --glow-1: rgba(246, 196, 83, 0.55); --glow-2: rgba(246, 196, 83, 0.3); }
+
+@layer components {
+  /* Cream "paper" card for forms and the question */
+  .card {
+    background: var(--paper);
+    color: var(--ink);
+    border-radius: 1.5rem;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(0, 0, 0, 0.05);
+  }
+  /* Frosted panel on the coloured background */
+  .panel {
+    background: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 1.25rem;
+  }
+  .text-accent { color: var(--accent); }
+
+  /* Chunky game-show buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.9rem 1.25rem;
+    border-radius: 1rem;
+    font-weight: 600;
+    color: #fff;
+    background: var(--btn, #374151);
+    box-shadow: 0 5px 0 var(--btn-shade, #111827), 0 12px 22px rgba(0, 0, 0, 0.25);
+    transition: transform 0.08s, box-shadow 0.08s, filter 0.15s;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn:active:not(:disabled) {
+    transform: translateY(4px);
+    box-shadow: 0 1px 0 var(--btn-shade, #111827);
+  }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-go { --btn: #22a559; --btn-shade: #15733c; }
+  .btn-accent { --btn: var(--accent); --btn-shade: var(--accent-dark); color: var(--accent-ink); }
+  .btn-info { --btn: #3b82f6; --btn-shade: #1d4ed8; }
+  .btn-dark { --btn: #374151; --btn-shade: #111827; }
+  .btn-ghost { --btn: rgba(255, 255, 255, 0.14); --btn-shade: rgba(0, 0, 0, 0.3); }
+
+  /* Answer tiles: a colour AND a shape each, so nobody relies on colour alone */
+  .tile {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 1rem 1.1rem;
+    border-radius: 1.1rem;
+    color: #fff;
+    font-family: 'Fredoka', system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 1.25rem;
+    line-height: 1.2;
+    text-align: left;
+    background: var(--tile);
+    box-shadow: 0 5px 0 var(--tile-shade);
+    transition: transform 0.1s, opacity 0.2s, box-shadow 0.1s;
+  }
+  button.tile:active:not(:disabled) { transform: translateY(4px); box-shadow: 0 1px 0 var(--tile-shade); }
+  .tile-a { --tile: #e23d4e; --tile-shade: #a81f30; }
+  .tile-b { --tile: #2f7de1; --tile-shade: #1b55a8; }
+  .tile-c { --tile: #e89a10; --tile-shade: #a96c02; }
+  .tile-d { --tile: #1f9d67; --tile-shade: #126c45; }
+  .tile-shape {
+    flex: none;
+    width: 2.6rem;
+    height: 2.6rem;
+    border-radius: 0.8rem;
+    background: rgba(0, 0, 0, 0.2);
+    display: grid;
+    place-items: center;
+    font-size: 1.25rem;
+  }
+  .tile.is-selected { outline: 4px solid #fff; outline-offset: 2px; transform: scale(1.02); }
+  .tile.is-dim { opacity: 0.38; }
+  .tile.is-correct { --tile: #16a34a; --tile-shade: #0f6b32; outline: 4px solid #fff; outline-offset: 2px; }
+  .tile.is-wrong { --tile: #4b5563; --tile-shade: #1f2937; }
+
+  /* Team chip (lobby, "who has answered") */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.45rem 0.8rem;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    font-weight: 700;
+    max-width: 100%;
+  }
+  .chip.is-in { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  .chip.is-right { background: #16a34a; border-color: transparent; }
+  .chip.is-wrong { background: rgba(0, 0, 0, 0.35); opacity: 0.7; }
+
+  .code {
+    font-family: 'Fredoka', system-ui, sans-serif;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+  }
+}
+
+/* ---------- Christmas dressing ---------- */
+/* String of lights along the top. Two sets twinkle in turn. */
+.lights {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 26px;
+  pointer-events: none;
+  z-index: 41;
+  background: linear-gradient(#0b1f15, #0b1f15) top / 100% 3px no-repeat;
+}
+.lights::before,
+.lights::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-size: 168px 26px;
+  animation: twinkle 1.6s ease-in-out infinite alternate;
+}
+.lights::before {
+  background-image:
+    radial-gradient(circle at 21px 13px, #ff5a5a 0 6px, rgba(255, 90, 90, 0.35) 7px, transparent 12px),
+    radial-gradient(circle at 105px 13px, #5ad17a 0 6px, rgba(90, 209, 122, 0.35) 7px, transparent 12px);
+}
+.lights::after {
+  background-image:
+    radial-gradient(circle at 63px 15px, #ffd45a 0 6px, rgba(255, 212, 90, 0.35) 7px, transparent 12px),
+    radial-gradient(circle at 147px 15px, #5aa9ff 0 6px, rgba(90, 169, 255, 0.35) 7px, transparent 12px);
+  animation-delay: 0.8s;
+}
+@keyframes twinkle {
+  from { opacity: 1; }
+  to { opacity: 0.35; }
+}
+
+/* Snow: two tiled layers moved with transform only, so phones stay smooth */
+.snow {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 40;
+}
+.snow::before,
+.snow::after {
+  content: '';
+  position: absolute;
+  inset: -400px 0 0 0;
+  background-image:
+    radial-gradient(circle, rgba(255, 255, 255, 0.9) 0 2px, transparent 3px),
+    radial-gradient(circle, rgba(255, 255, 255, 0.7) 0 1.5px, transparent 2.5px),
+    radial-gradient(circle, rgba(255, 255, 255, 0.8) 0 2.5px, transparent 3.5px),
+    radial-gradient(circle, rgba(255, 255, 255, 0.5) 0 1.5px, transparent 2.5px);
+  /* every tile is a divisor of 400px tall, so the loop is seamless */
+  background-size: 310px 400px, 230px 200px, 470px 400px, 170px 100px;
+  background-position: 30px 40px, 150px 130px, 260px 290px, 70px 60px;
+  animation: snowfall 16s linear infinite;
+}
+.snow::after {
+  background-size: 390px 400px, 270px 400px, 530px 200px, 210px 400px;
+  background-position: 200px 350px, 20px 220px, 330px 90px, 120px 10px;
+  opacity: 0.6;
+  animation-duration: 26s;
+}
+@keyframes snowfall {
+  from { transform: translateY(0); }
+  to { transform: translateY(400px); }
+}
+
+/* ---------- Motion ---------- */
+.confetti {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 45;
+}
+.confetti span {
+  position: absolute;
+  top: -24px;
+  border-radius: 2px;
+  animation: confetti-fall linear infinite;
+}
+@keyframes confetti-fall {
+  to { transform: translateY(110vh) rotate(720deg); }
 }
 
 @keyframes marquee {
-  0% {
-    transform: translateX(0%);
-  }
-  100% {
-    transform: translateX(-50%);
-  }
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
 }
+.animate-marquee { animation: marquee 22s linear infinite; }
 
-.animate-marquee {
-  animation: marquee 10s linear infinite;
+@keyframes pop-in {
+  0% { transform: scale(0.6); opacity: 0; }
+  70% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+.animate-pop { animation: pop-in 0.45s ease-out both; }
+
+@keyframes bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-10px); }
+}
+.animate-bob { animation: bob 2.2s ease-in-out infinite; }
+
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-8px); }
+  40%, 80% { transform: translateX(8px); }
+}
+.animate-shake { animation: shake 0.45s ease-in-out; }
+
+@media (prefers-reduced-motion: reduce) {
+  .snow, .confetti { display: none; }
+  .animate-bob, .animate-pop, .animate-shake, .lights::before, .lights::after { animation: none; }
 }

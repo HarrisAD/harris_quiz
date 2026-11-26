@@ -1,432 +1,481 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { QRCodeSVG } from 'qrcode.react';
 import { useSession } from '../../hooks/useSession';
 import { useQuiz } from '../../hooks/useQuiz';
 import { usePlayers } from '../../hooks/usePlayers';
 import { useAnswers } from '../../hooks/useAnswers';
-import { updateSession, resetSession } from '../../firebase/database';
+import { updateSession, resetSession, startQuestion, removePlayer } from '../../firebase/database';
 import { Timer } from '../shared/Timer';
 import { Leaderboard } from '../shared/Leaderboard';
-import { playGameStart, playRoundComplete, initAudio } from '../../utils/sounds';
+import { Confetti } from '../shared/Confetti';
+import { TILE_SHAPES, tileClass } from '../shared/AnswerButton';
+import { playGameStart, playRoundComplete } from '../../utils/sounds';
+import { BONUS_LABEL, buildRows, computeScores, qKey, scoreQuestion } from '../../utils/scoring';
+import type { SpeedBonus } from '../../types';
+
+const MEDALS = ['🥇', '🥈', '🥉'];
 
 export function AdminGame() {
-  const { sessionCode } = useParams<{ sessionCode: string }>();
+  const { sessionCode = '' } = useParams<{ sessionCode: string }>();
   const navigate = useNavigate();
   const { session, loading: sessionLoading } = useSession(sessionCode || null);
-  const { quiz } = useQuiz(session?.quizId || null);
-  const { playersList, playerCount, players } = usePlayers(sessionCode || null);
-  const { getQuestionAnswers, getAllAnswers } = useAnswers(sessionCode || null);
-  const [showAnswerHistory, setShowAnswerHistory] = useState(false);
-  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const { quiz, error: quizError } = useQuiz(session?.quizId || null);
+  const { players, playerCount } = usePlayers(sessionCode || null);
+  const answers = useAnswers(sessionCode || null);
+  const [modal, setModal] = useState<'answers' | 'teams' | 'reset' | null>(null);
   const prevStatusRef = useRef<string | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
+  const prevRevealRef = useRef(0);
+  const busyRef = useRef(false);
 
-  // Initialize audio
+  const scores = useMemo(
+    () => (quiz && session ? computeScores(quiz, session, answers, players) : {}),
+    [quiz, session, answers, players]
+  );
+
+  const status = session?.status;
+  const phase = session?.questionPhase;
+  const revealCount = session?.revealCount || 0;
+
+  // Sounds on game events
   useEffect(() => {
-    initAudio();
-  }, []);
-
-  // Play sounds on game events
-  useEffect(() => {
-    if (!session) return;
-
-    // Game start sound (lobby -> playing)
-    if (prevStatusRef.current === 'lobby' && session.status === 'playing') {
-      playGameStart();
+    if (!status) return;
+    if (prevStatusRef.current === 'lobby' && status === 'playing') playGameStart();
+    if (prevPhaseRef.current && prevPhaseRef.current !== 'round_end' && phase === 'round_end') playRoundComplete();
+    if (status === 'finished' && revealCount > prevRevealRef.current) {
+      if (revealCount >= playerCount) playGameStart();
+      else playRoundComplete();
     }
-
-    // Round end sound
-    if (prevPhaseRef.current !== 'round_end' && session.questionPhase === 'round_end') {
-      playRoundComplete();
-    }
-
-    prevStatusRef.current = session.status;
-    prevPhaseRef.current = session.questionPhase;
-  }, [session?.status, session?.questionPhase]);
-
-  const handleResetGame = async () => {
-    if (!sessionCode) return;
-    await resetSession(sessionCode);
-    setShowResetConfirm(false);
-  };
-
-  if (!sessionCode) {
-    navigate('/admin');
-    return null;
-  }
+    prevStatusRef.current = status;
+    prevPhaseRef.current = phase || null;
+    prevRevealRef.current = revealCount;
+  }, [status, phase, revealCount, playerCount]);
 
   if (sessionLoading) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-purple-600 to-indigo-700 flex items-center justify-center">
-        <div className="text-white text-xl">Loading...</div>
+      <div className="min-h-screen bg-main flex items-center justify-center">
+        <div className="text-xl">Loading...</div>
       </div>
     );
   }
 
   if (!session) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-purple-600 to-indigo-700 flex items-center justify-center p-4">
-        <div className="bg-white rounded-2xl p-8 text-center">
-          <h2 className="text-xl font-bold text-gray-800 mb-4">Session Not Found</h2>
-          <button
-            onClick={() => navigate('/admin')}
-            className="bg-purple-600 text-white px-6 py-2 rounded-lg"
-          >
-            Create New Game
+      <div className="min-h-screen bg-main flex items-center justify-center p-4">
+        <div className="card p-8 text-center">
+          <h2 className="text-xl font-bold mb-4">Game not found</h2>
+          <button onClick={() => navigate('/admin')} className="btn btn-accent">
+            Host a new game
           </button>
         </div>
       </div>
     );
   }
 
-  const currentRound = quiz?.rounds[session.currentRound];
-  const currentQuestion = currentRound?.questions[session.currentQuestion];
+  if (quizError) {
+    return (
+      <div className="min-h-screen bg-main flex items-center justify-center p-4">
+        <div className="card p-8 text-center">
+          <h2 className="text-xl font-bold mb-2">This game's quiz could not be loaded</h2>
+          <p className="text-gray-600 mb-4">It may have been deleted. Pick another quiz to host.</p>
+          <button onClick={() => navigate('/admin')} className="btn btn-accent">
+            Host a new game
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // A fast double click must not skip a question or a round
+  const act = (fn: () => Promise<unknown>) => async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      await fn();
+    } finally {
+      setTimeout(() => (busyRef.current = false), 500);
+    }
+  };
+
+  const round = session.currentRound;
+  const questionIndex = session.currentQuestion;
+  const currentRound = quiz?.rounds[round];
+  const currentQuestion = currentRound?.questions[questionIndex];
   const totalQuestions = currentRound?.questions.length || 0;
   const totalRounds = quiz?.rounds.length || 0;
+  const isLastQuestion = questionIndex >= totalQuestions - 1;
+  const isLastRound = round >= totalRounds - 1;
+  const speedBonus: SpeedBonus = session.speedBonus ?? 'light';
+  const roundTitle = currentRound?.name || `Round ${round + 1}`;
 
-  const isLastQuestion = session.currentQuestion >= totalQuestions - 1;
-  const isLastRound = session.currentRound >= totalRounds - 1;
+  const currentKey = qKey(round, questionIndex);
+  const currentAnswers = answers[currentKey] || {};
+  const answeredIds = Object.keys(currentAnswers).filter((id) => players[id]);
+  const overallRows = buildRows(players, scores);
+  const answersGiven = (id: string) => Object.values(answers).filter((perQuestion) => perQuestion[id]).length;
 
-  // Get answer stats for current question
-  const currentAnswers = currentQuestion
-    ? getQuestionAnswers(session.currentRound, session.currentQuestion)
-    : {};
-  const answerCount = Object.keys(currentAnswers).length;
+  const joinUrl = `${window.location.origin}${window.location.pathname}#/play?code=${sessionCode}`;
 
-  const handleStartQuiz = async () => {
-    await updateSession(sessionCode, {
-      status: 'playing',
-      questionPhase: 'waiting',
-    });
-  };
-
-  const handleStartQuestion = async () => {
-    await updateSession(sessionCode, {
-      questionPhase: 'answering',
-      questionStartedAt: Date.now(),
-    });
-  };
-
-  const handleRevealAnswer = async () => {
-    await updateSession(sessionCode, {
-      questionPhase: 'revealed',
-    });
-  };
-
-  const handleShowRoundLeaderboard = async () => {
-    await updateSession(sessionCode, {
-      questionPhase: 'round_end',
-    });
-  };
-
-  const handleNextRound = async () => {
-    await updateSession(sessionCode, {
-      currentRound: session.currentRound + 1,
+  const handleStartQuiz = act(() => updateSession(sessionCode, { status: 'playing', questionPhase: 'waiting' }));
+  const handleStartQuestion = act(() => startQuestion(sessionCode, round, questionIndex));
+  const revealAnswer = () => updateSession(sessionCode, { questionPhase: 'revealed' });
+  const handleShowRoundLeaderboard = act(() => updateSession(sessionCode, { questionPhase: 'round_end' }));
+  const handleNextQuestion = act(() =>
+    updateSession(sessionCode, { currentQuestion: questionIndex + 1, questionPhase: 'waiting', questionStartedAt: null })
+  );
+  const handleNextRound = act(() =>
+    updateSession(sessionCode, {
+      currentRound: round + 1,
       currentQuestion: 0,
       questionPhase: 'waiting',
       questionStartedAt: null,
-    });
+    })
+  );
+  const handleFinishQuiz = act(() =>
+    updateSession(sessionCode, { status: 'finished', questionPhase: 'waiting', revealCount: 0 })
+  );
+  const handleResetGame = async () => {
+    await resetSession(sessionCode);
+    setModal(null);
+  };
+  const handleRemove = (id: string, name: string) => {
+    if (window.confirm(`Remove ${name} from the game? Their answers will no longer count.`)) removePlayer(sessionCode, id);
   };
 
-  const handleFinishQuiz = async () => {
-    await updateSession(sessionCode, {
-      status: 'finished',
-      questionPhase: 'waiting',
-    });
-  };
+  const modalShell = (title: string, body: React.ReactNode) => (
+    <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50" onClick={() => setModal(null)}>
+      <div className="card max-w-3xl w-full max-h-[88vh] overflow-hidden" onClick={(e) => e.stopPropagation()}>
+        <div className="px-6 py-4 border-b border-black/10 flex justify-between items-center">
+          <h2 className="text-2xl font-bold">{title}</h2>
+          <button onClick={() => setModal(null)} className="text-gray-500 hover:text-gray-800 text-3xl leading-none">
+            &times;
+          </button>
+        </div>
+        <div className="p-6 overflow-y-auto max-h-[72vh]">{body}</div>
+      </div>
+    </div>
+  );
 
-  const handleNextQuestion = async () => {
-    await updateSession(sessionCode, {
-      currentQuestion: session.currentQuestion + 1,
-      questionPhase: 'waiting',
-      questionStartedAt: null,
-    });
-  };
-
-  // Build answer history grouped by round and question
-  const buildAnswerHistory = () => {
-    const allAnswers = getAllAnswers();
-    const history: Record<number, Record<number, { player: string; answer: string; answerText: string; correct: boolean; points: number }[]>> = {};
-
-    for (const key in allAnswers) {
-      const answer = allAnswers[key];
-
-      // Key format: odUserId_roundIdx_questionIdx
-      // Parse from end since odUserId can contain special chars
-      const parts = key.split('_');
-      if (parts.length < 3) continue;
-
-      const questionIdx = parseInt(parts[parts.length - 1]);
-      const roundIdx = parseInt(parts[parts.length - 2]);
-
-      // Skip invalid indices
-      if (isNaN(roundIdx) || isNaN(questionIdx)) continue;
-
-      // Skip if round/question doesn't exist in current quiz (orphan data)
-      const round = quiz?.rounds[roundIdx];
-      const question = round?.questions[questionIdx];
-      if (!round || !question) continue;
-
-      // Use odUserId from the answer object itself (more reliable)
-      const player = players[answer.odUserId];
-
-      if (!history[roundIdx]) history[roundIdx] = {};
-      if (!history[roundIdx][questionIdx]) history[roundIdx][questionIdx] = [];
-
-      const labels = ['A', 'B', 'C', 'D'];
-      const answerLabel = labels[answer.answerIndex] || '?';
-      const answerText = question.options[answer.answerIndex] || 'Unknown';
-
-      history[roundIdx][questionIdx].push({
-        player: player?.teamName || 'Unknown Player',
-        answer: answerLabel,
-        answerText: answerText,
-        correct: answer.correct,
-        points: answer.points,
-      });
-    }
-
-    return history;
-  };
-
-  // Convert history to display format with round/question names
-  const getHistoryDisplay = () => {
-    const history = buildAnswerHistory();
-    const display: { roundName: string; roundIdx: number; questions: { questionName: string; questionIdx: number; answers: { player: string; answer: string; answerText: string; correct: boolean; points: number }[] }[] }[] = [];
-
-    const sortedRounds = Object.keys(history).map(Number).sort((a, b) => a - b);
-
-    for (const roundIdx of sortedRounds) {
-      const round = quiz?.rounds[roundIdx];
-      const roundName = round?.name || `Round ${roundIdx + 1}`;
-      const questions: { questionName: string; questionIdx: number; answers: { player: string; answer: string; answerText: string; correct: boolean; points: number }[] }[] = [];
-
-      const sortedQuestions = Object.keys(history[roundIdx]).map(Number).sort((a, b) => a - b);
-
-      for (const questionIdx of sortedQuestions) {
-        const question = round?.questions[questionIdx];
-        const questionText = question?.question || 'Unknown';
-        const questionName = `Q${questionIdx + 1}: ${questionText.substring(0, 50)}${questionText.length > 50 ? '...' : ''}`;
-
-        questions.push({
-          questionName,
-          questionIdx,
-          answers: history[roundIdx][questionIdx],
-        });
-      }
-
-      display.push({ roundName, roundIdx, questions });
-    }
-
-    return display;
-  };
-
-  // Render answer history modal
-  const renderAnswerHistory = () => {
-    const historyDisplay = getHistoryDisplay();
-
-    return (
-      <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-        <div className="bg-white rounded-2xl max-w-4xl w-full max-h-[90vh] overflow-hidden">
-          <div className="p-6 border-b flex justify-between items-center">
-            <h2 className="text-2xl font-bold">Answer History</h2>
-            <button
-              onClick={() => setShowAnswerHistory(false)}
-              className="text-gray-500 hover:text-gray-700 text-2xl"
-            >
-              &times;
-            </button>
-          </div>
-          <div className="p-6 overflow-y-auto max-h-[70vh]">
-            {historyDisplay.length === 0 ? (
-              <p className="text-gray-500 text-center">No answers recorded yet</p>
-            ) : (
-              historyDisplay.map((round) => (
-                <div key={round.roundIdx} className="mb-6">
-                  <h3 className="text-lg font-bold text-purple-600 mb-3">{round.roundName}</h3>
-                  {round.questions.map((q) => (
-                    <div key={q.questionIdx} className="mb-4 bg-gray-50 rounded-lg p-4">
-                      <h4 className="font-medium text-gray-800 mb-2">{q.questionName}</h4>
-                      <div className="space-y-1">
-                        {q.answers.map((a, idx) => (
-                          <div
-                            key={idx}
-                            className={`p-2 rounded text-sm flex justify-between items-center ${
-                              a.correct ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'
-                            }`}
-                          >
-                            <div>
-                              <span className="font-medium">{a.player}</span>
-                              <span className="mx-2">→</span>
-                              <span>{a.answer}: {a.answerText}</span>
-                            </div>
-                            <span className="text-xs font-mono">{a.points}pts</span>
-                          </div>
-                        ))}
+  // Every answer so far, grouped by round and question
+  const renderAnswers = () => {
+    const blocks: React.ReactNode[] = [];
+    quiz?.rounds.forEach((r, ri) => {
+      const questions: React.ReactNode[] = [];
+      r.questions.forEach((question, qi) => {
+        const key = qKey(ri, qi);
+        const given = answers[key];
+        if (!given) return;
+        // Never show right or wrong for the question still being answered
+        const live = ri === round && qi === questionIndex && session.status === 'playing' && session.questionPhase === 'answering';
+        const results = scoreQuestion(question, given, session.questionStarts?.[key], speedBonus);
+        questions.push(
+          <div key={key} className="mb-4 bg-black/5 rounded-xl p-4">
+            <h4 className="font-bold mb-2">
+              Q{qi + 1}: {question.question}
+            </h4>
+            <div className="space-y-1">
+              {Object.keys(given)
+                .filter((id) => players[id])
+                .map((id) => {
+                  const a = given[id];
+                  const res = results[id];
+                  const text =
+                    question.type === 'number'
+                      ? String(a.value)
+                      : question.options?.[a.answerIndex ?? -1] || 'Unknown';
+                  const tone = live ? 'bg-gray-200 text-gray-700' : res?.correct ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800';
+                  return (
+                    <div key={id} className={`p-2 rounded-lg text-sm flex justify-between items-center ${tone}`}>
+                      <div>
+                        <span className="font-bold">
+                          {players[id].emoji} {players[id].teamName}
+                        </span>
+                        <span className="mx-2">→</span>
+                        <span>{live ? 'answered' : text}</span>
+                        {!live && res?.late && <span className="ml-2 text-xs">(too late)</span>}
                       </div>
+                      {!live && <span className="text-xs font-mono">{res?.points || 0} pts</span>}
                     </div>
-                  ))}
-                </div>
-              ))
-            )}
+                  );
+                })}
+            </div>
           </div>
+        );
+      });
+      if (questions.length > 0) {
+        blocks.push(
+          <div key={ri} className="mb-6">
+            <h3 className="text-lg font-bold mb-3">{r.name}</h3>
+            {questions}
+          </div>
+        );
+      }
+    });
+    return modalShell('Answers so far', blocks.length === 0 ? <p className="text-gray-500 text-center">No answers yet</p> : blocks);
+  };
+
+  // Remove a team at any point, e.g. someone who joined twice or never played
+  const renderTeams = () =>
+    modalShell(
+      'Teams',
+      <div className="space-y-2">
+        <p className="text-gray-600 text-sm mb-3">
+          A team that joined but is not playing can be removed here so it does not sit in the results.
+        </p>
+        {overallRows.map((row) => {
+          const given = answersGiven(row.id);
+          return (
+            <div key={row.id} className="flex items-center gap-3 bg-black/5 rounded-xl p-3">
+              <span className="text-2xl">{row.emoji || '🙂'}</span>
+              <div className="flex-1 min-w-0">
+                <p className="font-bold truncate">{row.name}</p>
+                <p className={`text-sm ${given === 0 ? 'text-red-600 font-semibold' : 'text-gray-500'}`}>
+                  {given === 0 ? 'Has not answered anything yet' : `${given} answer${given !== 1 ? 's' : ''}`} •{' '}
+                  {row.score.toLocaleString()} pts
+                </p>
+              </div>
+              <button onClick={() => handleRemove(row.id, row.name)} className="btn btn-dark py-2 px-3 text-sm">
+                Remove
+              </button>
+            </div>
+          );
+        })}
+        {overallRows.length === 0 && <p className="text-gray-500 text-center">No teams in the game</p>}
+      </div>
+    );
+
+  const renderReset = () =>
+    modalShell(
+      'Play again?',
+      <div>
+        <p className="text-gray-700 mb-6">
+          This clears all answers, scores and jokers. The same teams stay in the game with code{' '}
+          <strong>{sessionCode}</strong>, so nobody needs to rejoin.
+        </p>
+        <div className="flex gap-3">
+          <button onClick={() => setModal(null)} className="btn btn-dark flex-1">
+            Cancel
+          </button>
+          <button onClick={handleResetGame} className="btn btn-go flex-1">
+            Reset and play again
+          </button>
         </div>
       </div>
     );
-  };
 
-  // Lobby state
+  const modals = (
+    <>
+      {modal === 'answers' && renderAnswers()}
+      {modal === 'teams' && renderTeams()}
+      {modal === 'reset' && renderReset()}
+    </>
+  );
+
+  const toolbar = (
+    <div className="flex items-center gap-2 text-sm">
+      <button onClick={() => setModal('teams')} className="panel px-3 py-2 hover:bg-white/20">
+        Teams ({playerCount})
+      </button>
+      <button onClick={() => setModal('answers')} className="panel px-3 py-2 hover:bg-white/20">
+        Answers
+      </button>
+      <div className="panel px-3 py-2">
+        Join: <span className="code">{sessionCode}</span>
+      </div>
+    </div>
+  );
+
+  // ---------- Lobby ----------
   if (session.status === 'lobby') {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-purple-600 to-indigo-700 p-4">
-        <div className="max-w-2xl mx-auto">
-          {/* Header */}
-          <div className="text-center mb-8">
-            <h1 className="text-3xl font-bold text-white mb-2">
-              {quiz?.name || 'Quiz'}
-            </h1>
-            <div className="bg-white/10 backdrop-blur-sm rounded-xl p-6 inline-block">
-              <p className="text-white/60 text-sm mb-1">Join at</p>
-              <p className="text-white text-lg mb-2">your-site.com/play</p>
-              <p className="text-white/60 text-sm mb-1">Game Code</p>
-              <p className="text-5xl font-mono font-bold text-white tracking-widest">
-                {sessionCode}
-              </p>
+      <div className="min-h-screen bg-main p-4 pt-10">
+        <div className="max-w-5xl mx-auto">
+          <h1 className="text-4xl md:text-6xl font-bold text-center mb-8 drop-shadow-lg">{quiz?.name || 'Quiz'}</h1>
+
+          <div className="grid md:grid-cols-2 gap-6 mb-6">
+            <div className="card p-6 flex flex-col items-center text-center">
+              <p className="font-display text-2xl font-semibold mb-3">Scan to join</p>
+              <QRCodeSVG value={joinUrl} size={220} bgColor="transparent" />
+              <p className="text-gray-500 text-sm mt-4">or open</p>
+              <p className="text-sm break-all font-semibold">{joinUrl.split('?')[0]}</p>
+              <p className="text-gray-500 text-sm mt-3">and enter the code</p>
+              <p className="code text-6xl text-gray-900">{sessionCode}</p>
+            </div>
+
+            <div className="panel p-6 flex flex-col">
+              <h2 className="text-2xl font-semibold mb-4">
+                {playerCount === 0 ? 'Waiting for teams...' : `${playerCount} team${playerCount !== 1 ? 's' : ''} in`}
+              </h2>
+              <div className="flex flex-wrap gap-2 content-start flex-1">
+                {overallRows.map((row) => (
+                  <span key={row.id} className="chip text-lg animate-pop">
+                    <span className="text-2xl">{row.emoji || '🙂'}</span>
+                    <span className="truncate">{row.name}</span>
+                    <button
+                      onClick={() => handleRemove(row.id, row.name)}
+                      className="text-white/50 hover:text-white ml-1"
+                      aria-label={`Remove ${row.name}`}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+                {playerCount === 0 && <p className="text-white/60">Point a phone camera at the code.</p>}
+              </div>
             </div>
           </div>
 
-          {/* Players */}
-          <div className="bg-white/10 backdrop-blur-sm rounded-xl p-6 mb-6">
-            <h2 className="text-xl font-bold text-white mb-4">
-              Players ({playerCount})
-            </h2>
-            {playerCount === 0 ? (
-              <p className="text-white/60">Waiting for players to join...</p>
-            ) : (
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
-                {playersList.map((player) => (
-                  <div
-                    key={player.odUserId}
-                    className="bg-white/10 rounded-lg p-3 text-white text-center truncate"
+          <div className="panel p-6 mb-6">
+            <div className="flex flex-col md:flex-row md:items-center gap-4">
+              <div className="flex-1">
+                <h2 className="text-xl font-semibold">Speed bonus</h2>
+                <p className="text-white/70 text-sm">
+                  A right answer is worth 1,000. Faster answers can earn extra. Off is fairest for the youngest and
+                  oldest players.
+                </p>
+              </div>
+              <div className="grid grid-cols-3 gap-2 md:w-[26rem]">
+                {(Object.keys(BONUS_LABEL) as SpeedBonus[]).map((option) => (
+                  <button
+                    key={option}
+                    onClick={() => updateSession(sessionCode, { speedBonus: option })}
+                    className={`btn py-3 ${speedBonus === option ? 'btn-accent' : 'btn-ghost'}`}
                   >
-                    {player.teamName}
-                  </div>
+                    {BONUS_LABEL[option]}
+                  </button>
                 ))}
               </div>
-            )}
+            </div>
+            <p className="text-white/70 text-sm mt-4">
+              🃏 Every team has one joker. They play it on their phone just before a round starts, and that round scores
+              double.
+            </p>
           </div>
 
-          {/* Start button */}
-          <button
-            onClick={handleStartQuiz}
-            disabled={playerCount === 0}
-            className="w-full bg-green-500 hover:bg-green-600 disabled:bg-gray-500 disabled:cursor-not-allowed text-white font-bold py-4 rounded-xl text-xl transition-colors"
-          >
-            {playerCount === 0 ? 'Waiting for Players...' : 'Start Quiz!'}
+          <button onClick={handleStartQuiz} disabled={playerCount === 0} className="btn btn-go w-full text-3xl py-5">
+            {playerCount === 0 ? 'Waiting for teams...' : 'Start the quiz!'}
           </button>
         </div>
       </div>
     );
   }
 
-  // Game finished
+  // ---------- Finale: reveal from last place up ----------
   if (session.status === 'finished') {
+    const n = overallRows.length;
+    const allRevealed = revealCount >= n;
+    const nextPlace = n - revealCount;
+    const winner = overallRows[0];
+
     return (
-      <div className="min-h-screen bg-gradient-to-br from-purple-600 to-pink-600 p-4">
-        {showAnswerHistory && renderAnswerHistory()}
-        <div className="max-w-2xl mx-auto">
+      <div className="min-h-screen bg-final p-4 pt-10">
+        {modals}
+        {allRevealed && n > 0 && <Confetti />}
+        <div className="max-w-3xl mx-auto">
           <div className="text-center mb-8">
-            <h1 className="text-4xl font-bold text-white mb-2">Game Over!</h1>
-            <p className="text-white/80 text-xl">Final Results</p>
+            {allRevealed && winner ? (
+              <div className="animate-pop">
+                <div className="text-8xl mb-2 animate-bob">{winner.emoji || '🏆'}</div>
+                <h1 className="text-5xl md:text-7xl font-bold text-accent drop-shadow-lg">{winner.name} wins!</h1>
+                <p className="text-white/80 text-2xl mt-2">{winner.score.toLocaleString()} points</p>
+              </div>
+            ) : (
+              <>
+                <h1 className="text-5xl md:text-6xl font-bold drop-shadow-lg">The results...</h1>
+                <p className="text-white/80 text-xl mt-2">From last place to first</p>
+              </>
+            )}
           </div>
 
-          <Leaderboard players={playersList} title="Final Standings" />
+          <div className="panel p-5 space-y-2">
+            {overallRows.map((row, index) => {
+              const shown = index >= n - revealCount;
+              return (
+                <div
+                  key={`${row.id}-${shown}`}
+                  className={`flex items-center gap-4 px-4 py-3 rounded-xl ${shown ? 'animate-pop' : ''} ${
+                    shown && index === 0
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)] text-3xl font-bold'
+                      : shown
+                      ? 'bg-white/15 text-2xl font-semibold'
+                      : 'bg-white/5 text-2xl text-white/40'
+                  }`}
+                >
+                  <span className="w-10 text-center shrink-0">{MEDALS[index] ?? index + 1}</span>
+                  <span className="shrink-0">{shown ? row.emoji || '🙂' : '🎁'}</span>
+                  <span className="flex-1 truncate font-display">{shown ? row.name : '? ? ?'}</span>
+                  <span className="font-display tabular-nums">{shown ? row.score.toLocaleString() : ''}</span>
+                </div>
+              );
+            })}
+          </div>
 
           <div className="mt-6 space-y-3">
-            <button
-              onClick={() => setShowAnswerHistory(true)}
-              className="w-full bg-white/20 hover:bg-white/30 text-white font-bold py-4 rounded-xl transition-colors"
-            >
-              View All Answers
-            </button>
-            <button
-              onClick={() => setShowResetConfirm(true)}
-              className="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-4 rounded-xl transition-colors"
-            >
-              Play Again (Same Quiz)
-            </button>
-            <button
-              onClick={() => navigate('/admin')}
-              className="w-full bg-white/10 hover:bg-white/20 text-white font-bold py-4 rounded-xl transition-colors"
-            >
-              Host Different Quiz
-            </button>
-          </div>
-
-          {/* Reset confirmation modal */}
-          {showResetConfirm && (
-            <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-              <div className="bg-white rounded-2xl p-6 max-w-md w-full">
-                <h2 className="text-xl font-bold mb-4">Start New Game?</h2>
-                <p className="text-gray-600 mb-6">
-                  This will clear all players and scores. Everyone will need to rejoin with the same code: <strong>{sessionCode}</strong>
-                </p>
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => setShowResetConfirm(false)}
-                    className="flex-1 bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold py-3 rounded-xl transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    onClick={handleResetGame}
-                    className="flex-1 bg-green-500 hover:bg-green-600 text-white font-bold py-3 rounded-xl transition-colors"
-                  >
-                    Reset & Play Again
-                  </button>
-                </div>
-              </div>
+            {!allRevealed && (
+              <>
+                <button
+                  onClick={act(() => updateSession(sessionCode, { revealCount: revealCount + 1 }))}
+                  className="btn btn-accent w-full text-3xl py-5"
+                >
+                  {nextPlace === 1 ? 'Reveal the winner!' : `Reveal place ${nextPlace}`}
+                </button>
+                <button
+                  onClick={() => updateSession(sessionCode, { revealCount: n })}
+                  className="w-full text-white/70 hover:text-white py-2"
+                >
+                  Skip to the full results
+                </button>
+              </>
+            )}
+            <div className="grid sm:grid-cols-2 gap-3">
+              <button onClick={() => setModal('answers')} className="btn btn-ghost">
+                View all answers
+              </button>
+              <button onClick={() => setModal('teams')} className="btn btn-ghost">
+                Teams
+              </button>
+              <button onClick={() => setModal('reset')} className="btn btn-go">
+                Play again (same quiz)
+              </button>
+              <button onClick={() => navigate('/admin')} className="btn btn-ghost">
+                Host a different quiz
+              </button>
             </div>
-          )}
+          </div>
         </div>
       </div>
     );
   }
 
-  // Round end leaderboard
+  // ---------- End of round ----------
   if (session.questionPhase === 'round_end') {
+    const remaining = totalRounds - round - 1;
     return (
-      <div className="min-h-screen bg-gradient-to-br from-orange-500 to-pink-600 p-4">
-        <div className="max-w-2xl mx-auto">
+      <div className="min-h-screen bg-roundend p-4 pt-10">
+        {modals}
+        <div className="max-w-5xl mx-auto">
+          <div className="flex justify-end mb-2">{toolbar}</div>
           <div className="text-center mb-8">
-            <h1 className="text-4xl font-bold text-white mb-2">
-              {currentRound?.name || `Round ${session.currentRound + 1}`} Complete!
-            </h1>
-            <p className="text-white/80 text-xl">
-              {isLastRound ? 'Final Round Finished!' : `${totalRounds - session.currentRound - 1} round${totalRounds - session.currentRound - 1 !== 1 ? 's' : ''} remaining`}
+            <h1 className="text-4xl md:text-6xl font-bold drop-shadow-lg">{roundTitle}</h1>
+            <p className="text-accent text-2xl font-display mt-2">
+              {isLastRound ? 'That was the final round!' : `Round complete. ${remaining} to go.`}
             </p>
           </div>
 
-          <Leaderboard
-            players={playersList}
-            title="Leaderboard"
-            showRoundScore={session.currentRound}
-          />
+          <div className="grid md:grid-cols-2 gap-6">
+            <Leaderboard rows={buildRows(players, scores, round)} title="This round" />
+            <Leaderboard rows={overallRows} title="Overall" />
+          </div>
 
-          <div className="mt-6 space-y-3">
+          <div className="mt-6">
             {isLastRound ? (
-              <button
-                onClick={handleFinishQuiz}
-                className="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-4 rounded-xl text-xl transition-colors"
-              >
-                Show Final Results
+              <button onClick={handleFinishQuiz} className="btn btn-accent w-full text-3xl py-5">
+                On to the final results
               </button>
             ) : (
-              <button
-                onClick={handleNextRound}
-                className="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-4 rounded-xl text-xl transition-colors"
-              >
-                Start Round {session.currentRound + 2}
+              <button onClick={handleNextRound} className="btn btn-go w-full text-3xl py-5">
+                Start round {round + 2}
               </button>
             )}
           </div>
@@ -435,128 +484,172 @@ export function AdminGame() {
     );
   }
 
-  // Playing state
+  // ---------- Playing ----------
+  const revealed = session.questionPhase === 'revealed';
+  const answering = session.questionPhase === 'answering';
+  const isNumber = currentQuestion?.type === 'number';
+  // The question stays hidden until the clock starts, so nobody gets a head start from the big screen
+  const hidden = session.questionPhase === 'waiting';
+  const results =
+    revealed && currentQuestion
+      ? scoreQuestion(currentQuestion, currentAnswers, session.questionStarts?.[currentKey], speedBonus)
+      : {};
+  const jokersThisRound = Object.values(players).filter((p) => p.jokerRound === round);
+  const optionCounts = (currentQuestion?.options || []).map(
+    (_, i) => answeredIds.filter((id) => currentAnswers[id].answerIndex === i).length
+  );
+  const target = currentQuestion?.correctNumber ?? 0;
+  const guesses = isNumber
+    ? answeredIds
+        .filter((id) => typeof currentAnswers[id].value === 'number')
+        .map((id) => ({ id, name: players[id].teamName, emoji: players[id].emoji, value: currentAnswers[id].value as number }))
+        .sort((a, b) => Math.abs(a.value - target) - Math.abs(b.value - target))
+    : [];
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-purple-600 to-indigo-700 p-4">
-      {showAnswerHistory && renderAnswerHistory()}
-      <div className="max-w-4xl mx-auto">
-        {/* Header */}
-        <div className="flex justify-between items-center mb-6">
-          <div className="text-white">
-            <h2 className="text-xl font-bold">
-              {currentRound?.name || `Round ${session.currentRound + 1}`}
-            </h2>
-            <p className="text-white/60">
-              Question {session.currentQuestion + 1} of {totalQuestions}
+    <div className="min-h-screen bg-main p-4 pt-10">
+      {modals}
+      <div className="max-w-7xl mx-auto">
+        <div className="flex flex-wrap justify-between items-center gap-3 mb-5">
+          <div>
+            <h2 className="text-2xl md:text-3xl font-semibold">{roundTitle}</h2>
+            <p className="text-accent font-display text-lg">
+              Question {questionIndex + 1} of {totalQuestions}
             </p>
           </div>
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setShowAnswerHistory(true)}
-              className="bg-white/10 hover:bg-white/20 rounded-lg px-3 py-2 text-white text-sm transition-colors"
-            >
-              View Answers
-            </button>
-            <div className="bg-white/10 rounded-lg px-4 py-2 text-white">
-              Code: <span className="font-mono font-bold">{sessionCode}</span>
-            </div>
-          </div>
+          {toolbar}
         </div>
 
-        {/* Main content area */}
-        <div className="grid md:grid-cols-3 gap-6">
-          {/* Question panel */}
-          <div className="md:col-span-2">
-            {/* Question */}
-            <div className="bg-white rounded-2xl p-6 mb-6">
-              <h3 className="text-2xl font-bold text-gray-800 mb-6">
-                {currentQuestion?.question}
+        <div className="grid lg:grid-cols-[1fr_20rem] gap-6">
+          <div>
+            <div className="card p-6 md:p-10 mb-5">
+              <h3 className="text-3xl md:text-5xl font-semibold leading-tight text-center">
+                {hidden ? `Question ${questionIndex + 1}. Get ready...` : currentQuestion?.question}
               </h3>
-
-              <div className="space-y-3">
-                {currentQuestion?.options.map((option, index) => {
-                  const labels = ['A', 'B', 'C', 'D'];
-                  const isCorrect = index === currentQuestion.correctIndex;
-                  const showCorrect = session.questionPhase === 'revealed';
-
-                  return (
-                    <div
-                      key={index}
-                      className={`p-4 rounded-xl flex items-center gap-4 ${
-                        showCorrect && isCorrect
-                          ? 'bg-green-100 border-2 border-green-500'
-                          : 'bg-gray-100'
-                      }`}
-                    >
-                      <span className="w-10 h-10 rounded-full bg-gray-200 flex items-center justify-center font-bold">
-                        {labels[index]}
-                      </span>
-                      <span className="flex-1">{option}</span>
-                      {showCorrect && isCorrect && (
-                        <span className="text-green-600 font-bold">✓ Correct</span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Timer & Stats */}
-            <div className="flex items-center justify-between bg-white/10 backdrop-blur-sm rounded-xl p-4">
-              <div className="text-white">
-                <p className="text-sm text-white/60">Answers received</p>
-                <p className="text-2xl font-bold">
-                  {answerCount} / {playerCount}
-                </p>
-              </div>
-
-              {session.questionPhase === 'answering' && session.questionStartedAt && currentQuestion && (
-                <Timer
-                  startTime={session.questionStartedAt}
-                  duration={currentQuestion.timeLimit}
-                  size="large"
+              {!hidden && currentQuestion?.image && (
+                <img
+                  src={currentQuestion.image}
+                  alt=""
+                  className="max-h-[40vh] mx-auto rounded-xl mt-6"
+                  onError={(e) => (e.currentTarget.style.display = 'none')}
                 />
               )}
             </div>
 
-            {/* Control buttons */}
-            <div className="mt-6 space-y-3">
+            {hidden ? null : isNumber ? (
+              <div className="panel p-6 text-center">
+                {revealed ? (
+                  <>
+                    <p className="text-white/70 text-xl">The answer is</p>
+                    <p className="text-7xl font-bold font-display text-accent mb-5 animate-pop">{target.toLocaleString()}</p>
+                    <div className="space-y-2 max-w-xl mx-auto">
+                      {guesses.map((g) => (
+                        <div
+                          key={g.id}
+                          className={`flex justify-between px-4 py-2 rounded-xl text-xl ${
+                            results[g.id]?.correct ? 'bg-green-600 font-bold' : 'bg-white/10'
+                          }`}
+                        >
+                          <span>
+                            {g.emoji} {g.name}
+                          </span>
+                          <span className="font-display tabular-nums">{g.value.toLocaleString()}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-3xl font-display">🎯 Type your best guess. Closest wins!</p>
+                )}
+              </div>
+            ) : (
+              <div className="grid md:grid-cols-2 gap-4">
+                {currentQuestion?.options?.map((option, index) => {
+                  const isCorrect = index === currentQuestion.correctIndex;
+                  return (
+                    <div
+                      key={index}
+                      className={`${tileClass(index)} md:text-3xl md:py-6 ${
+                        revealed ? (isCorrect ? 'is-correct animate-pop' : 'is-dim') : ''
+                      }`}
+                    >
+                      <span className="tile-shape">{TILE_SHAPES[index]}</span>
+                      <span className="flex-1">{option}</span>
+                      {revealed && <span className="text-xl opacity-90">{optionCounts[index]}</span>}
+                      {revealed && isCorrect && <span className="text-4xl">✓</span>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {session.questionPhase === 'waiting' && questionIndex === 0 && (
+              <p className="panel p-3 text-center mt-5 text-lg">
+                🃏 {isLastRound ? 'Last chance to play a joker! ' : 'Jokers can be played now. '}
+                {jokersThisRound.length > 0
+                  ? `Doubling this round: ${jokersThisRound.map((p) => p.teamName).join(', ')}`
+                  : 'Nobody is doubling this round yet.'}
+              </p>
+            )}
+
+            <div className="mt-6">
               {session.questionPhase === 'waiting' && (
-                <button
-                  onClick={handleStartQuestion}
-                  className="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-4 rounded-xl text-xl transition-colors"
-                >
-                  Start Timer
+                <button onClick={handleStartQuestion} className="btn btn-go w-full text-3xl py-5">
+                  Show the question and start the clock
                 </button>
               )}
-
-              {session.questionPhase === 'answering' && (
-                <button
-                  onClick={handleRevealAnswer}
-                  className="w-full bg-yellow-500 hover:bg-yellow-600 text-white font-bold py-4 rounded-xl text-xl transition-colors"
-                >
-                  Reveal Answer
+              {answering && (
+                <button onClick={act(revealAnswer)} className="btn btn-accent w-full text-2xl py-4">
+                  {answeredIds.length >= playerCount && playerCount > 0 ? 'Everyone is in. Reveal the answer' : 'Reveal the answer now'}
                 </button>
               )}
-
-              {session.questionPhase === 'revealed' && (
+              {revealed && (
                 <button
                   onClick={isLastQuestion ? handleShowRoundLeaderboard : handleNextQuestion}
-                  className="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-4 rounded-xl text-xl transition-colors"
+                  className="btn btn-info w-full text-3xl py-5"
                 >
-                  {isLastQuestion ? 'Show Round Leaderboard' : 'Next Question'}
+                  {isLastQuestion ? 'Show the round scores' : 'Next question'}
                 </button>
               )}
             </div>
           </div>
 
-          {/* Leaderboard sidebar */}
-          <div>
-            <Leaderboard
-              players={playersList}
-              title="Leaderboard"
-              maxDisplay={8}
-            />
+          <div className="space-y-5">
+            <div className="panel p-5 flex flex-col items-center">
+              {answering && session.questionStartedAt && currentQuestion ? (
+                <Timer
+                  startTime={session.questionStartedAt}
+                  duration={currentQuestion.timeLimit}
+                  size="xl"
+                  onTimeUp={revealAnswer}
+                />
+              ) : (
+                <div className="w-40 h-40 rounded-full border-4 border-white/20 grid place-items-center text-5xl">
+                  {revealed ? '✅' : '⏱️'}
+                </div>
+              )}
+              <p className="font-display text-xl mt-3">
+                {answeredIds.length} of {playerCount} answered
+              </p>
+              <div className="flex flex-wrap gap-1.5 justify-center mt-3">
+                {overallRows.map((row) => {
+                  const answered = answeredIds.includes(row.id);
+                  const state = revealed
+                    ? results[row.id]?.correct
+                      ? 'is-right'
+                      : 'is-wrong'
+                    : answered
+                    ? 'is-in'
+                    : '';
+                  return (
+                    <span key={row.id} className={`chip text-sm ${state}`}>
+                      <span>{row.emoji || '🙂'}</span>
+                      <span className="truncate max-w-[7rem]">{row.name}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </div>
       </div>

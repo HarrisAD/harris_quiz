@@ -6,10 +6,19 @@ import { QuizCreator } from './components/admin/QuizCreator';
 import { JoinGame } from './components/player/JoinGame';
 import { PlayerGame } from './components/player/PlayerGame';
 import { Watermark } from './components/shared/Watermark';
+import { isChristmas } from './utils/theme';
+import { useStayAwake } from './hooks/useStayAwake';
 
 function App() {
+  useStayAwake();
   return (
     <HashRouter>
+      {isChristmas() && (
+        <>
+          <div className="snow" />
+          <div className="lights" />
+        </>
+      )}
       <Watermark />
       <Routes>
         <Route path="/" element={<Home />} />

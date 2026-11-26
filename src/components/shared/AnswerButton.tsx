@@ -1,5 +1,10 @@
+// One answer tile. Each option has its own colour and shape, the same on
+// the phones and on the host screen.
+export const TILE_SHAPES = ['▲', '◆', '●', '■'];
+export const tileClass = (index: number) => `tile tile-${'abcd'[index] ?? 'a'}`;
+
 interface AnswerButtonProps {
-  label: string;
+  index: number;
   text: string;
   onClick: () => void;
   disabled?: boolean;
@@ -8,35 +13,8 @@ interface AnswerButtonProps {
   showResult?: boolean;
 }
 
-const colorVariants: Record<string, { base: string; selected: string; correct: string; wrong: string }> = {
-  A: {
-    base: 'bg-red-500 hover:bg-red-600',
-    selected: 'bg-red-600 ring-4 ring-red-300',
-    correct: 'bg-green-500',
-    wrong: 'bg-red-800',
-  },
-  B: {
-    base: 'bg-blue-500 hover:bg-blue-600',
-    selected: 'bg-blue-600 ring-4 ring-blue-300',
-    correct: 'bg-green-500',
-    wrong: 'bg-blue-800',
-  },
-  C: {
-    base: 'bg-yellow-500 hover:bg-yellow-600',
-    selected: 'bg-yellow-600 ring-4 ring-yellow-300',
-    correct: 'bg-green-500',
-    wrong: 'bg-yellow-800',
-  },
-  D: {
-    base: 'bg-green-500 hover:bg-green-600',
-    selected: 'bg-green-600 ring-4 ring-green-300',
-    correct: 'bg-green-500',
-    wrong: 'bg-green-800',
-  },
-};
-
 export function AnswerButton({
-  label,
+  index,
   text,
   onClick,
   disabled = false,
@@ -44,33 +22,17 @@ export function AnswerButton({
   correct,
   showResult = false,
 }: AnswerButtonProps) {
-  const colors = colorVariants[label] || colorVariants.A;
-
-  let colorClass = colors.base;
-  if (showResult) {
-    colorClass = correct ? colors.correct : colors.wrong;
-  } else if (selected) {
-    colorClass = colors.selected;
-  }
+  let state = '';
+  if (showResult) state = correct ? 'is-correct' : selected ? 'is-wrong animate-shake' : 'is-dim';
+  else if (selected) state = 'is-selected';
+  else if (disabled) state = 'is-dim';
 
   return (
-    <button
-      onClick={onClick}
-      disabled={disabled}
-      className={`
-        w-full p-4 rounded-xl text-white font-semibold text-lg
-        flex items-center gap-4 transition-all
-        ${colorClass}
-        ${disabled && !showResult ? 'opacity-50 cursor-not-allowed' : ''}
-        ${showResult && correct ? 'animate-pulse' : ''}
-      `}
-    >
-      <span className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center font-bold">
-        {label}
-      </span>
-      <span className="flex-1 text-left">{text}</span>
-      {showResult && correct && <span className="text-2xl">✓</span>}
-      {showResult && selected && !correct && <span className="text-2xl">✗</span>}
+    <button onClick={onClick} disabled={disabled} className={`${tileClass(index)} ${state} flex-1 min-h-[4.5rem]`}>
+      <span className="tile-shape">{TILE_SHAPES[index]}</span>
+      <span className="flex-1">{text}</span>
+      {showResult && correct && <span className="text-3xl">✓</span>}
+      {showResult && selected && !correct && <span className="text-3xl">✗</span>}
     </button>
   );
 }

@@ -1,397 +1,395 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useSession } from '../../hooks/useSession';
 import { useQuiz } from '../../hooks/useQuiz';
 import { usePlayers } from '../../hooks/usePlayers';
 import { useAnswers } from '../../hooks/useAnswers';
-import { submitAnswer, updatePlayerScore } from '../../firebase/database';
+import { submitAnswer, playJoker, serverNow } from '../../firebase/database';
 import { Timer } from '../shared/Timer';
 import { AnswerButton } from '../shared/AnswerButton';
 import { Leaderboard } from '../shared/Leaderboard';
-import { playSelect, playCorrect, playWrong, playRoundComplete, playGameStart, initAudio } from '../../utils/sounds';
+import { Confetti } from '../shared/Confetti';
+import { playSelect, playCorrect, playWrong, playRoundComplete, playGameStart } from '../../utils/sounds';
+import { buildRows, computeScores, qKey, scoreQuestion } from '../../utils/scoring';
+
+// Which player this tab is. sessionStorage is per tab; localStorage lets a
+// phone pick its team back up after a refresh or a closed tab.
+function resolvePlayerId(sessionCode: string): string {
+  const fromTab = sessionStorage.getItem(`player_${sessionCode}`);
+  if (fromTab) return fromTab;
+  const lastId = localStorage.getItem('lastPlayerId');
+  if (localStorage.getItem('lastSessionCode') === sessionCode && lastId) {
+    sessionStorage.setItem(`player_${sessionCode}`, lastId);
+    return lastId;
+  }
+  return '';
+}
 
 export function PlayerGame() {
-  const { sessionCode } = useParams<{ sessionCode: string }>();
+  const { sessionCode = '' } = useParams<{ sessionCode: string }>();
   const navigate = useNavigate();
   const { session, loading: sessionLoading, error: sessionError } = useSession(sessionCode || null);
   const { quiz } = useQuiz(session?.quizId || null);
-  const { players, playersList } = usePlayers(sessionCode || null);
-  const { hasPlayerAnswered, getPlayerAnswer } = useAnswers(sessionCode || null);
+  const { players, loading: playersLoading } = usePlayers(sessionCode || null);
+  const answers = useAnswers(sessionCode || null);
 
-  const [selectedAnswer, setSelectedAnswer] = useState<number | null>(null);
-  const [hasSubmitted, setHasSubmitted] = useState(false);
+  const [odUserId] = useState(() => resolvePlayerId(sessionCode));
+  const [pendingIndex, setPendingIndex] = useState<number | null>(null);
+  const [numberInput, setNumberInput] = useState('');
+  const [timeUp, setTimeUp] = useState(false);
+  const [submitError, setSubmitError] = useState('');
   const prevPhaseRef = useRef<string | null>(null);
   const prevStatusRef = useRef<string | null>(null);
 
-  // Get player info from sessionStorage (per-tab, allows multiple players in same browser)
-  // Fall back to localStorage for reconnection after refresh/tab close
-  let odUserId = sessionStorage.getItem(`player_${sessionCode}`) || '';
-  let teamName = sessionStorage.getItem(`teamName_${sessionCode}`) || '';
+  const myPlayer = odUserId ? players[odUserId] : undefined;
+  const round = session?.currentRound ?? 0;
+  const questionIndex = session?.currentQuestion ?? 0;
+  const currentRound = quiz?.rounds[round];
+  const currentQuestion = currentRound?.questions[questionIndex];
+  const key = qKey(round, questionIndex);
+  const myAnswer = answers[key]?.[odUserId];
+  const status = session?.status;
+  const phase = session?.questionPhase;
+  const speedBonus = session?.speedBonus ?? 'light';
 
-  // Try to reconnect from localStorage if sessionStorage is empty
-  if (!odUserId && sessionCode) {
-    const lastCode = localStorage.getItem('lastSessionCode');
-    const lastPlayerId = localStorage.getItem('lastPlayerId');
-    const lastName = localStorage.getItem('lastTeamName');
+  const scores = useMemo(
+    () => (quiz && session ? computeScores(quiz, session, answers, players) : {}),
+    [quiz, session, answers, players]
+  );
+  const myResult = useMemo(
+    () =>
+      currentQuestion
+        ? scoreQuestion(currentQuestion, answers[key], session?.questionStarts?.[key], speedBonus)[odUserId]
+        : undefined,
+    [currentQuestion, answers, key, session?.questionStarts, speedBonus, odUserId]
+  );
+  const myCorrect = !!myResult?.correct;
+  const iAnswered = !!myAnswer;
 
-    if (lastCode === sessionCode && lastPlayerId && lastName) {
-      // Restore to sessionStorage for this session
-      odUserId = lastPlayerId;
-      teamName = lastName;
-      sessionStorage.setItem(`player_${sessionCode}`, odUserId);
-      sessionStorage.setItem(`teamName_${sessionCode}`, teamName);
-    }
-  }
-
-  if (!teamName) teamName = 'Unknown Team';
-
-  // Get my player from the players object directly
-  const myPlayer = odUserId ? players[odUserId] : null;
-
-  // Get current question data
-  const currentRound = quiz?.rounds[session?.currentRound || 0];
-  const currentQuestion = currentRound?.questions[session?.currentQuestion || 0];
-
-  // Initialize audio on mount (required for mobile browsers)
+  // Sounds on game events
   useEffect(() => {
-    initAudio();
-  }, []);
+    if (!status) return;
+    if (prevStatusRef.current === 'lobby' && status === 'playing') playGameStart();
+    if (prevPhaseRef.current === 'answering' && phase === 'revealed' && iAnswered) {
+      if (myCorrect) playCorrect();
+      else playWrong();
+    }
+    if (prevPhaseRef.current && prevPhaseRef.current !== 'round_end' && phase === 'round_end') playRoundComplete();
+    prevPhaseRef.current = phase || null;
+    prevStatusRef.current = status;
+  }, [status, phase, myCorrect, iAnswered]);
 
-  // Play sounds when game state changes
+  // Fresh state for each question
   useEffect(() => {
-    if (!session || !odUserId) return;
+    setPendingIndex(null);
+    setNumberInput('');
+    setTimeUp(false);
+    setSubmitError('');
+  }, [round, questionIndex, session?.questionStartedAt]);
 
-    const prevPhase = prevPhaseRef.current;
-    const prevStatus = prevStatusRef.current;
-    const currentPhase = session.questionPhase;
+  const outOfTime = () =>
+    !session?.questionStartedAt ||
+    !currentQuestion ||
+    serverNow() - session.questionStartedAt > currentQuestion.timeLimit * 1000;
 
-    // Game start sound (lobby -> playing)
-    if (prevStatus === 'lobby' && session.status === 'playing') {
-      playGameStart();
+  const send = async (answer: { answerIndex: number } | { value: number }) => {
+    if (!session || session.questionPhase !== 'answering' || timeUp || outOfTime()) {
+      setTimeUp(true);
+      return;
     }
-
-    // When answer is revealed, play correct/wrong sound
-    if (prevPhase === 'answering' && currentPhase === 'revealed') {
-      const answer = getPlayerAnswer(odUserId, session.currentRound, session.currentQuestion);
-      if (answer) {
-        if (answer.correct) {
-          playCorrect();
-        } else {
-          playWrong();
-        }
-      }
-    }
-
-    // When round ends, play celebration
-    if (prevPhase !== 'round_end' && currentPhase === 'round_end') {
-      playRoundComplete();
-    }
-
-    prevPhaseRef.current = currentPhase;
-    prevStatusRef.current = session.status;
-  }, [session?.questionPhase, session?.status, session?.currentRound, session?.currentQuestion, odUserId, getPlayerAnswer]);
-
-  // Reset state when question changes
-  useEffect(() => {
-    setSelectedAnswer(null);
-    setHasSubmitted(false);
-  }, [session?.currentRound, session?.currentQuestion]);
-
-  // Check if already answered (e.g., on page reload)
-  useEffect(() => {
-    if (session && odUserId) {
-      const answered = hasPlayerAnswered(odUserId, session.currentRound, session.currentQuestion);
-      if (answered) {
-        setHasSubmitted(true);
-        const answer = getPlayerAnswer(odUserId, session.currentRound, session.currentQuestion);
-        if (answer) {
-          setSelectedAnswer(answer.answerIndex);
-        }
-      }
-    }
-  }, [session, odUserId, hasPlayerAnswered, getPlayerAnswer]);
-
-  const handleSubmitAnswer = async (answerIndex: number) => {
-    if (!sessionCode || !session || !currentQuestion || !session.questionStartedAt) return;
-
-    // Play selection sound
     playSelect();
-
-    // Allow changing answer before submission is final
-    setSelectedAnswer(answerIndex);
-
-    const isCorrect = answerIndex === currentQuestion.correctIndex;
-    const timeElapsed = (Date.now() - session.questionStartedAt) / 1000;
-    const timeRemaining = Math.max(0, currentQuestion.timeLimit - timeElapsed);
-
-    // Calculate points: 1000 base + up to 500 speed bonus
-    const points = isCorrect
-      ? 1000 + Math.floor(500 * (timeRemaining / currentQuestion.timeLimit))
-      : 0;
-
-    // Don't show points yet - will be revealed when answer is shown
-
-    // Get current scores from Firebase directly
-    const currentTotalScore = myPlayer?.totalScore || 0;
-    const currentRoundScore = myPlayer?.scores?.[session.currentRound] || 0;
-
-    // If already submitted, need to subtract old points first
-    let oldPoints = 0;
-    if (hasSubmitted) {
-      const oldAnswer = getPlayerAnswer(odUserId, session.currentRound, session.currentQuestion);
-      oldPoints = oldAnswer?.points || 0;
-    }
-
-    const newRoundScore = currentRoundScore - oldPoints + points;
-    const newTotalScore = currentTotalScore - oldPoints + points;
-
+    setSubmitError('');
     try {
-      await submitAnswer(
-        sessionCode,
-        odUserId,
-        session.currentRound,
-        session.currentQuestion,
-        answerIndex,
-        isCorrect,
-        points
-      );
-
-      await updatePlayerScore(sessionCode, odUserId, session.currentRound, newRoundScore, newTotalScore);
-
-      setHasSubmitted(true);
+      await submitAnswer(sessionCode, round, questionIndex, odUserId, answer);
     } catch (err) {
       console.error('Failed to submit answer:', err);
+      setPendingIndex(null);
+      setSubmitError('That did not send. Tap again.');
     }
   };
 
-  if (!sessionCode || !odUserId) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex items-center justify-center p-4">
-        <div className="bg-white rounded-2xl p-8 text-center">
-          <h2 className="text-xl font-bold text-gray-800 mb-4">Session Error</h2>
-          <p className="text-gray-600 mb-4">Unable to find your game session.</p>
-          <button
-            onClick={() => navigate('/play')}
-            className="bg-blue-600 text-white px-6 py-2 rounded-lg"
-          >
-            Join a Game
-          </button>
-        </div>
+  const handleChoice = (index: number) => {
+    setPendingIndex(index);
+    send({ answerIndex: index });
+  };
+
+  const handleNumber = (e: React.FormEvent) => {
+    e.preventDefault();
+    const value = Number(numberInput.replace(/,/g, ''));
+    if (numberInput.trim() === '' || !Number.isFinite(value)) {
+      setSubmitError('Enter a number');
+      return;
+    }
+    send({ value });
+  };
+
+  const messageCard = (title: string, body: string, button: string) => (
+    <div className="min-h-screen bg-play flex items-center justify-center p-4">
+      <div className="card p-8 text-center max-w-sm w-full">
+        <h2 className="text-2xl font-bold mb-3">{title}</h2>
+        {body && <p className="text-gray-600 mb-5">{body}</p>}
+        <button onClick={() => navigate(`/play?code=${sessionCode}`)} className="btn btn-accent w-full">
+          {button}
+        </button>
       </div>
-    );
+    </div>
+  );
+
+  if (!sessionCode || !odUserId) {
+    return messageCard('Join the game first', 'This phone is not in the game yet.', 'Join the game');
   }
 
-  if (sessionLoading) {
+  if (sessionLoading || playersLoading) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex items-center justify-center">
-        <div className="text-white text-xl">Loading...</div>
+      <div className="min-h-screen bg-play flex items-center justify-center">
+        <div className="text-xl">Loading...</div>
       </div>
     );
   }
 
   if (sessionError || !session) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex items-center justify-center p-4">
-        <div className="bg-white rounded-2xl p-8 text-center">
-          <h2 className="text-xl font-bold text-gray-800 mb-4">Game Not Found</h2>
-          <button
-            onClick={() => navigate('/play')}
-            className="bg-blue-600 text-white px-6 py-2 rounded-lg"
-          >
-            Join Another Game
-          </button>
-        </div>
-      </div>
-    );
+    return messageCard('Game not found', 'Check the code on the big screen.', 'Try again');
   }
 
-  // Lobby state
+  if (!myPlayer) {
+    return messageCard('You are not in this game', 'The host may have removed your team. Join again to play.', 'Join again');
+  }
+
+  const mascot = myPlayer.emoji || '🙂';
+  const overallRows = buildRows(players, scores);
+  const myRank = overallRows.findIndex((r) => r.id === odUserId) + 1;
+  const myTotal = scores[odUserId]?.total || 0;
+  const roundTitle = currentRound?.name || `Round ${round + 1}`;
+  const isLastRound = !!quiz && round >= quiz.rounds.length - 1;
+
+  const header = (right?: React.ReactNode) => (
+    <div className="flex justify-between items-center gap-3 mb-4 pt-5">
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="text-3xl">{mascot}</span>
+        <div className="min-w-0">
+          <p className="font-display font-semibold truncate leading-tight">{myPlayer.teamName}</p>
+          <p className="text-sm text-white/70 leading-tight">
+            {myTotal.toLocaleString()} pts{myPlayer.jokerRound === round ? ' • 🃏 double round' : ''}
+          </p>
+        </div>
+      </div>
+      {right}
+    </div>
+  );
+
+  // ---------- Lobby ----------
   if (session.status === 'lobby') {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex items-center justify-center p-4">
-        <div className="bg-white/10 backdrop-blur-sm rounded-2xl p-8 text-center max-w-md w-full">
-          <h1 className="text-3xl font-bold text-white mb-2">You're In!</h1>
-          <p className="text-white/80 text-xl mb-6">{teamName}</p>
-
-          <div className="bg-white/10 rounded-xl p-4 mb-6">
-            <p className="text-white/60 text-sm mb-1">Game Code</p>
-            <p className="text-3xl font-mono font-bold text-white tracking-widest">
-              {sessionCode}
-            </p>
-          </div>
-
-          <div className="animate-pulse">
-            <p className="text-white/80">Waiting for host to start...</p>
+      <div className="min-h-screen bg-play flex items-center justify-center p-4">
+        <div className="text-center max-w-sm w-full">
+          <div className="text-8xl mb-4 animate-bob">{mascot}</div>
+          <h1 className="text-4xl font-bold mb-1">You're in!</h1>
+          <p className="text-accent font-display text-2xl mb-8">{myPlayer.teamName}</p>
+          <div className="panel p-4">
+            <p className="text-white/80 animate-pulse">Look at the big screen. The host will start soon.</p>
           </div>
         </div>
       </div>
     );
   }
 
-  // Game finished
+  // ---------- Finale ----------
   if (session.status === 'finished') {
-    const myRank = playersList.findIndex((p) => p.odUserId === odUserId) + 1;
+    const n = overallRows.length;
+    const revealCount = session.revealCount || 0;
+    const allRevealed = revealCount >= n;
+    const mineRevealed = myRank > 0 && myRank - 1 >= n - revealCount;
 
     return (
-      <div className="min-h-screen bg-gradient-to-br from-purple-600 to-pink-600 flex flex-col items-center justify-center p-4">
-        <div className="text-center mb-8">
-          <h1 className="text-4xl font-bold text-white mb-2">Game Over!</h1>
-          {myRank === 1 && <p className="text-6xl">🏆</p>}
-          {myRank === 2 && <p className="text-6xl">🥈</p>}
-          {myRank === 3 && <p className="text-6xl">🥉</p>}
-          <p className="text-white text-xl mt-4">
-            You finished #{myRank} with {myPlayer?.totalScore?.toLocaleString() || 0} points!
-          </p>
-        </div>
-
-        <div className="w-full max-w-md">
-          <Leaderboard
-            players={playersList}
-            title="Final Standings"
-            highlightPlayerId={odUserId}
-          />
-        </div>
-      </div>
-    );
-  }
-
-  // Round end leaderboard
-  if (session.questionPhase === 'round_end') {
-    const myRank = playersList.findIndex((p) => p.odUserId === odUserId) + 1;
-    const myRoundScore = myPlayer?.scores?.[session.currentRound] || 0;
-
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-orange-500 to-pink-600 flex flex-col items-center justify-center p-4">
+      <div className="min-h-screen bg-final flex flex-col items-center justify-center p-4">
+        {mineRevealed && myRank === 1 && <Confetti />}
         <div className="text-center mb-6">
-          <h1 className="text-3xl font-bold text-white mb-2">
-            {currentRound?.name || `Round ${session.currentRound + 1}`} Complete!
-          </h1>
-          <p className="text-white/80 text-lg mb-2">
-            Your round score: {myRoundScore.toLocaleString()} points
-          </p>
-          <p className="text-white/60">
-            Position #{myRank} overall
+          {mineRevealed ? (
+            <div className="animate-pop">
+              <div className="text-8xl animate-bob">{['🏆', '🥈', '🥉'][myRank - 1] ?? mascot}</div>
+              <h1 className="text-4xl font-bold mt-3">{myRank === 1 ? 'You won!' : `You came #${myRank}`}</h1>
+              <p className="text-accent font-display text-2xl mt-1">{myTotal.toLocaleString()} points</p>
+            </div>
+          ) : (
+            <>
+              <div className="text-8xl animate-bob">🥁</div>
+              <h1 className="text-4xl font-bold mt-3">The results...</h1>
+              <p className="text-white/80 text-xl mt-2 animate-pulse">Watch the big screen</p>
+            </>
+          )}
+        </div>
+
+        {allRevealed && (
+          <div className="w-full max-w-md">
+            <Leaderboard rows={overallRows} title="Final standings" highlightId={odUserId} />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ---------- End of round ----------
+  if (session.questionPhase === 'round_end') {
+    const myRoundScore = scores[odUserId]?.rounds[round] || 0;
+
+    return (
+      <div className="min-h-screen bg-roundend flex flex-col items-center justify-center p-4">
+        <div className="text-center mb-5">
+          <h1 className="text-3xl font-bold">{roundTitle}</h1>
+          <p className="text-accent font-display text-4xl mt-2">+{myRoundScore.toLocaleString()}</p>
+          <p className="text-white/80">
+            this round{myPlayer.jokerRound === round ? ' 🃏 doubled' : ''} • #{myRank} overall
           </p>
         </div>
 
         <div className="w-full max-w-md">
-          <Leaderboard
-            players={playersList}
-            title="Round Standings"
-            showRoundScore={session.currentRound}
-            highlightPlayerId={odUserId}
-          />
-        </div>
-
-        <div className="mt-4 text-center">
-          <p className="text-white/40 text-sm">Total: {myPlayer?.totalScore?.toLocaleString() || 0} points</p>
-        </div>
-
-        <div className="mt-4 text-center">
-          <p className="text-white/60">Waiting for next round...</p>
+          <Leaderboard rows={overallRows} title="Overall" highlightId={odUserId} />
         </div>
       </div>
     );
   }
 
-  // Waiting for question
+  // ---------- Waiting for the next question ----------
   if (session.questionPhase === 'waiting') {
+    const jokerUsed = myPlayer.jokerRound !== undefined;
+    const canPlayJoker = !jokerUsed && questionIndex === 0;
+
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex items-center justify-center p-4">
-        <div className="text-center">
-          <h2 className="text-2xl font-bold text-white mb-2">
-            {currentRound?.name || `Round ${session.currentRound + 1}`}
-          </h2>
-          <p className="text-white/80 text-lg">
-            Question {session.currentQuestion + 1} coming up...
-          </p>
-          <div className="mt-4 animate-pulse">
-            <div className="w-16 h-16 border-4 border-white/30 border-t-white rounded-full animate-spin mx-auto" />
-          </div>
+      <div className="min-h-screen bg-play flex flex-col p-4">
+        {header()}
+        <div className="flex-1 flex flex-col items-center justify-center text-center max-w-md w-full mx-auto">
+          <p className="text-accent font-display text-xl">{roundTitle}</p>
+          <h2 className="text-4xl font-bold mt-1">Question {questionIndex + 1}</h2>
+          <p className="text-white/80 text-lg mt-2 animate-pulse">Get ready...</p>
+
+          {canPlayJoker && (
+            <div className="panel p-4 mt-8 w-full">
+              <p className="text-white/90 mb-3">
+                {isLastRound
+                  ? 'Last round! Use your joker now or lose it. It doubles your points for this round.'
+                  : 'You have one joker for the whole quiz. Play it now to double your points for this round.'}
+              </p>
+              <button onClick={() => playJoker(sessionCode, odUserId, round)} className="btn btn-accent w-full text-xl">
+                🃏 Play my joker on this round
+              </button>
+            </div>
+          )}
+          {myPlayer.jokerRound === round && (
+            <p className="mt-8 text-accent font-display text-xl animate-pop">🃏 Joker played. This round counts double!</p>
+          )}
         </div>
       </div>
     );
   }
 
-  // Answering or revealed phase
+  // ---------- Answering / revealed ----------
   if (!currentQuestion) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex items-center justify-center">
-        <div className="text-white text-xl">Loading question...</div>
+      <div className="min-h-screen bg-play flex items-center justify-center">
+        <div className="text-xl">Loading question...</div>
       </div>
     );
   }
 
   const showResults = session.questionPhase === 'revealed';
-  const answerLabels = ['A', 'B', 'C', 'D'];
-  const canChangeAnswer = session.questionPhase === 'answering';
+  const locked = showResults || timeUp;
+  const isNumber = currentQuestion.type === 'number';
+  const selectedIndex = pendingIndex ?? myAnswer?.answerIndex ?? null;
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-600 to-purple-700 flex flex-col p-4">
-      {/* Header */}
-      <div className="flex justify-between items-center mb-4">
-        <div className="text-white">
-          <p className="text-sm opacity-80">
-            Round {session.currentRound + 1} • Q{session.currentQuestion + 1}
-          </p>
-          <p className="font-semibold">{teamName}</p>
-        </div>
-        {session.questionPhase === 'answering' && session.questionStartedAt && (
+    <div className="min-h-screen bg-play flex flex-col p-4">
+      {header(
+        session.questionPhase === 'answering' && session.questionStartedAt ? (
           <Timer
             startTime={session.questionStartedAt}
             duration={currentQuestion.timeLimit}
             size="small"
+            onTimeUp={() => setTimeUp(true)}
+          />
+        ) : undefined
+      )}
+
+      <div className="card p-5 mb-4">
+        <h2 className="text-xl md:text-2xl font-semibold text-center leading-snug">{currentQuestion.question}</h2>
+        {currentQuestion.image && (
+          <img
+            src={currentQuestion.image}
+            alt=""
+            className="max-h-52 mx-auto rounded-xl mt-4"
+            onError={(e) => (e.currentTarget.style.display = 'none')}
           />
         )}
       </div>
 
-      {/* Question */}
-      <div className="bg-white/10 backdrop-blur-sm rounded-xl p-6 mb-6">
-        <h2 className="text-xl md:text-2xl font-bold text-white text-center">
-          {currentQuestion.question}
-        </h2>
-      </div>
-
-      {/* Answer status */}
-      {hasSubmitted && !showResults && (
-        <div className="bg-green-500/20 border border-green-400 rounded-xl p-4 mb-4 text-center">
-          <p className="text-white font-semibold">Answer selected!</p>
-          <p className="text-white/80 text-sm">Tap another option to change your answer</p>
+      {showResults ? (
+        <div className={`rounded-2xl p-4 mb-4 text-center animate-pop ${myCorrect ? 'bg-green-600' : 'bg-black/40'}`}>
+          <p className="font-display font-bold text-3xl">
+            {myCorrect
+              ? `✓ +${(myResult?.points || 0).toLocaleString()}`
+              : !iAnswered
+              ? 'No answer'
+              : myResult?.late
+              ? 'Too late!'
+              : isNumber
+              ? 'Not the closest'
+              : '✗ Not this time'}
+          </p>
+          {myCorrect && myPlayer.jokerRound === round && (
+            <p className="text-accent font-semibold mt-1">
+              🃏 Joker doubles it to {((myResult?.points || 0) * 2).toLocaleString()}
+            </p>
+          )}
+          {isNumber && (
+            <p className="text-white/90 mt-1">
+              The answer was {currentQuestion.correctNumber?.toLocaleString()}
+              {typeof myAnswer?.value === 'number' ? `. You said ${myAnswer.value.toLocaleString()}` : ''}
+            </p>
+          )}
         </div>
-      )}
-
-      {/* Points earned - only show after reveal */}
-      {showResults && (() => {
-        const myAnswer = getPlayerAnswer(odUserId, session.currentRound, session.currentQuestion);
-        const points = myAnswer?.points || 0;
-        return (
-          <div
-            className={`rounded-xl p-4 mb-4 text-center ${
-              points > 0 ? 'bg-green-500/30' : 'bg-red-500/30'
-            }`}
-          >
-            <p className="text-white font-bold text-2xl">
-              {points > 0 ? `+${points} points!` : 'No points'}
+      ) : (
+        (iAnswered || timeUp) && (
+          <div className={`rounded-2xl px-4 py-3 mb-4 text-center ${timeUp ? 'bg-black/40' : 'bg-white/15'}`}>
+            <p className="font-display font-semibold text-lg">
+              {timeUp ? (iAnswered ? "Time's up. Answer locked in." : "Time's up!") : 'Answer in! Tap another to change it.'}
             </p>
           </div>
-        );
-      })()}
+        )
+      )}
 
-      {/* Answers */}
-      <div className="flex-1 flex flex-col gap-3">
-        {currentQuestion.options.map((option, index) => (
-          <AnswerButton
-            key={index}
-            label={answerLabels[index]}
-            text={option}
-            onClick={() => handleSubmitAnswer(index)}
-            disabled={!canChangeAnswer}
-            selected={selectedAnswer === index}
-            correct={index === currentQuestion.correctIndex}
-            showResult={showResults}
+      {submitError && <p className="text-accent text-center font-semibold mb-3">{submitError}</p>}
+
+      {isNumber ? (
+        <form onSubmit={handleNumber} className="flex flex-col gap-3">
+          <p className="text-white/80 text-center">🎯 Closest guess wins</p>
+          <input
+            type="text"
+            inputMode="decimal"
+            value={numberInput}
+            onChange={(e) => setNumberInput(e.target.value)}
+            disabled={locked}
+            placeholder={typeof myAnswer?.value === 'number' ? String(myAnswer.value) : 'Your guess'}
+            className="w-full px-4 py-4 text-4xl text-center font-display rounded-2xl bg-[var(--paper)] text-gray-900 disabled:opacity-50"
           />
-        ))}
-      </div>
+          <button type="submit" disabled={locked} className="btn btn-go w-full text-2xl py-4">
+            {iAnswered ? 'Change my guess' : 'Send my guess'}
+          </button>
+        </form>
+      ) : (
+        <div className="flex-1 flex flex-col gap-3 pb-2">
+          {(currentQuestion.options || []).map((option, index) => (
+            <AnswerButton
+              key={index}
+              index={index}
+              text={option}
+              onClick={() => handleChoice(index)}
+              disabled={locked}
+              selected={selectedIndex === index}
+              correct={index === currentQuestion.correctIndex}
+              showResult={showResults}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

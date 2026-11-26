@@ -1,83 +1,62 @@
 import { useState, useEffect, useRef } from 'react';
+import { serverNow } from '../../firebase/database';
 import { playTick, playUrgentTick, playTimeUp } from '../../utils/sounds';
 
 interface TimerProps {
-  startTime: number; // timestamp when question started
+  startTime: number; // server timestamp when the question opened
   duration: number; // seconds
   onTimeUp?: () => void;
-  size?: 'small' | 'large';
+  size?: 'small' | 'large' | 'xl';
   enableSound?: boolean;
 }
 
 export function Timer({ startTime, duration, onTimeUp, size = 'large', enableSound = true }: TimerProps) {
   const [timeLeft, setTimeLeft] = useState(duration);
-  const lastTickRef = useRef<number>(duration + 1);
+  const onTimeUpRef = useRef(onTimeUp);
 
   useEffect(() => {
-    const calculateTimeLeft = () => {
-      const elapsed = (Date.now() - startTime) / 1000;
-      const remaining = Math.max(0, duration - elapsed);
-      return Math.ceil(remaining);
-    };
+    onTimeUpRef.current = onTimeUp;
+  }, [onTimeUp]);
 
-    setTimeLeft(calculateTimeLeft());
-    lastTickRef.current = duration + 1;
+  useEffect(() => {
+    const remaining = () => Math.ceil(Math.max(0, duration - (serverNow() - startTime) / 1000));
+    let lastTick = duration + 1;
 
-    const interval = setInterval(() => {
-      const remaining = calculateTimeLeft();
-      setTimeLeft(remaining);
+    const tick = () => {
+      const left = remaining();
+      setTimeLeft(left);
 
-      // Play tick sounds for last 5 seconds (only once per second)
-      if (enableSound && remaining <= 5 && remaining > 0 && remaining < lastTickRef.current) {
-        lastTickRef.current = remaining;
-        if (remaining <= 3) {
-          playUrgentTick();
-        } else {
-          playTick();
-        }
+      if (enableSound && left <= 5 && left > 0 && left < lastTick) {
+        lastTick = left;
+        if (left <= 3) playUrgentTick();
+        else playTick();
       }
 
-      if (remaining <= 0) {
+      if (left <= 0) {
         clearInterval(interval);
         if (enableSound) playTimeUp();
-        onTimeUp?.();
+        onTimeUpRef.current?.();
       }
-    }, 100);
+    };
 
+    const interval = setInterval(tick, 100);
+    tick();
     return () => clearInterval(interval);
-  }, [startTime, duration, onTimeUp, enableSound]);
+  }, [startTime, duration, enableSound]);
 
-  const percentage = (timeLeft / duration) * 100;
-  const isLow = timeLeft <= 5;
-  const isCritical = timeLeft <= 3;
-
-  const sizeClasses = size === 'large'
-    ? 'w-32 h-32 text-4xl'
-    : 'w-16 h-16 text-xl';
-
-  const colorClasses = isCritical
-    ? 'text-red-500 border-red-500'
-    : isLow
-    ? 'text-orange-500 border-orange-500'
-    : 'text-white border-white';
+  const percentage = duration > 0 ? (timeLeft / duration) * 100 : 0;
+  const sizeClasses =
+    size === 'xl' ? 'w-40 h-40 text-7xl' : size === 'large' ? 'w-32 h-32 text-5xl' : 'w-16 h-16 text-2xl';
+  const colorClasses = timeLeft <= 3 ? 'text-red-400' : timeLeft <= 5 ? 'text-orange-300' : 'text-[var(--accent)]';
 
   return (
-    <div className={`relative ${sizeClasses} ${colorClasses}`}>
-      {/* Background circle */}
-      <svg className="w-full h-full transform -rotate-90">
+    <div className={`relative shrink-0 ${sizeClasses} ${colorClasses}`}>
+      <svg className="w-full h-full transform -rotate-90" viewBox="0 0 100 100">
+        <circle cx="50" cy="50" r="45" fill="none" stroke="currentColor" strokeWidth="4" opacity="0.2" />
         <circle
-          cx="50%"
-          cy="50%"
-          r="45%"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="4"
-          opacity="0.2"
-        />
-        <circle
-          cx="50%"
-          cy="50%"
-          r="45%"
+          cx="50"
+          cy="50"
+          r="45"
           fill="none"
           stroke="currentColor"
           strokeWidth="4"
@@ -86,8 +65,7 @@ export function Timer({ startTime, duration, onTimeUp, size = 'large', enableSou
           className="transition-all duration-100"
         />
       </svg>
-      {/* Time text */}
-      <div className="absolute inset-0 flex items-center justify-center font-bold">
+      <div className="absolute inset-0 flex items-center justify-center font-display font-bold tabular-nums">
         {timeLeft}
       </div>
     </div>

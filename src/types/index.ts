@@ -1,9 +1,14 @@
 // Quiz content types
+export type QuestionType = 'choice' | 'number';
+
 export interface Question {
   question: string;
-  options: string[];
-  correctIndex: number;
-  timeLimit: number; // seconds, default 30
+  type?: QuestionType; // default 'choice'
+  options?: string[]; // 2-4 options for 'choice' (2 = true/false)
+  correctIndex?: number; // for 'choice'
+  correctNumber?: number; // for 'number' (closest guess wins)
+  timeLimit: number; // seconds
+  image?: string; // optional picture URL
 }
 
 export interface Round {
@@ -20,6 +25,7 @@ export interface Quiz {
 // Game session types
 export type SessionStatus = 'lobby' | 'playing' | 'finished';
 export type QuestionPhase = 'waiting' | 'answering' | 'revealed' | 'round_end';
+export type SpeedBonus = 'off' | 'light' | 'full';
 
 export interface Session {
   quizId: string;
@@ -27,28 +33,28 @@ export interface Session {
   currentRound: number;
   currentQuestion: number;
   questionPhase: QuestionPhase;
-  questionStartedAt: number | null; // timestamp
+  questionStartedAt: number | null; // server timestamp of the live question
+  questionStarts?: Record<string, number>; // "round_question" -> server timestamp
+  speedBonus?: SpeedBonus;
+  revealCount?: number; // how many places the finale has revealed, from last place up
   createdAt: number;
 }
 
-// Player types
 export interface Player {
   odUserId: string;
   teamName: string;
-  scores: Record<number, number>; // roundIndex -> score
-  totalScore: number;
+  emoji?: string;
+  jokerRound?: number; // round index this team doubled
   joinedAt: number;
 }
 
-// Answer types
 export interface Answer {
-odUserId: string;
-  answerIndex: number;
-  answeredAt: number;
-  correct: boolean;
-  points: number;
+  odUserId: string;
+  answerIndex?: number; // 'choice' questions
+  value?: number; // 'number' questions
+  answeredAt: number; // server timestamp
 }
 
-// Helper type for realtime data with keys
 export type PlayersMap = Record<string, Player>;
-export type AnswersMap = Record<string, Answer>;
+// "round_question" -> playerId -> Answer
+export type AnswersTree = Record<string, Record<string, Answer>>;

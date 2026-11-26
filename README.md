@@ -1,75 +1,61 @@
-# React + TypeScript + Vite
+# Harris Quiz
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+A realtime family quiz. One screen hosts (the TV), everyone else joins on a phone by scanning a QR code.
 
-Currently, two official plugins are available:
+React + Vite + TypeScript, Firebase Realtime Database, deployed to GitHub Pages on every push to `main`.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Run it
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+npm install
+npm run dev      # local
+npm test         # scoring and CSV checks
+npm run build
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+Firebase settings live in `.env.local` (see `.env.local.example`). The GitHub deploy reads the same values from repository secrets.
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+## Firebase rules
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+The app has no login, so the database rules must allow it in. Test-mode rules expire after 30 days, which is what broke it in January 2026. Use these (Realtime Database, Rules tab):
+
+```json
+{
+  "rules": {
+    "quizzes":  { ".read": true, "$id": { ".write": true } },
+    "sessions": { "$code": { ".read": true, ".write": true } },
+    "players":  { "$code": { ".read": true, ".write": true } },
+    "answers":  { "$code": { ".read": true, ".write": true } }
+  }
+}
 ```
 
+## How it works
 
+- **Scores are never stored.** They are worked out from the answers each time (`src/utils/scoring.ts`), and a question only counts once its answer is revealed.
+- **Timing uses Firebase's clock**, not each phone's.
+- **Question types:** multiple choice (2 to 4 options), true/false, closest number wins, and any question can carry a picture link.
+- **Speed bonus** is a host setting in the lobby: off, light (+200) or full (+500).
+- **Joker:** each team can double one round, played on their phone before the round's first question.
+- **Finale:** the host reveals the final standings from last place up.
+- **Christmas theme** switches on from 22 Nov to 5 Jan. Force it with `?theme=christmas` or `?theme=classic`.
+
+## CSV format
+
+`Round,Question,OptionA,OptionB,OptionC,OptionD,CorrectAnswer,TimeLimit,Image`
+
+- CorrectAnswer is `A`-`D` or the exact text of an option.
+- True/false: `True,False` in A and B, leave C and D empty.
+- Closest number: leave all four options empty and put the number in CorrectAnswer.
+- Rows that cannot be read are listed and skipped, never guessed.
+
+## Quiz files
+
+The quizzes in `quizzes/*.csv` are the source for the saved quizzes of the same name. Edit a file, then run `npm run publish-quizzes` to replace the saved copy (it refuses to publish a file with any bad row). These files contain the answers, so do not read them if you want to play.
+
+## Things that are deliberately handled
+
+- A team that joins and never answers scores 0 and still appears in the results. The host can remove any team at any point from the Teams button.
+- Joining with a name that is already in the game offers to carry on as that team, instead of creating a second one.
+- The screen is kept awake while the quiz is open, and a device that wakes from sleep reconnects straight away.
+- The question stays hidden on the host screen until the clock starts.
