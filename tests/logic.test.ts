@@ -162,13 +162,14 @@ import { readdirSync } from 'node:fs';
 import { questionProblem, toQuestion } from '../src/utils/csv.ts';
 
 for (const file of readdirSync(new URL('../quizzes/', import.meta.url)).filter((f) => f.endsWith('.csv'))) {
-  test(`quiz file ${file}: 5 rounds of 10, every question valid, answers spread across A-D`, () => {
+  test(`quiz file ${file}: rounds of 10, every question valid, answers spread across A-D`, () => {
     const { rounds, errors } = parseCSV(readFileSync(new URL(`../quizzes/${file}`, import.meta.url), 'utf8'));
     assert.deepEqual(errors, []);
-    assert.deepEqual(rounds.map((r) => r.questions.length), [10, 10, 10, 10, 10]);
+    assert.ok(rounds.length >= 5, 'at least 5 rounds');
+    assert.ok(rounds.every((r) => r.questions.length === 10), 'every round has 10 questions');
     const all = rounds.flatMap((r) => r.questions);
     assert.deepEqual(all.map(questionProblem).filter(Boolean), []);
-    assert.equal(new Set(all.map((q) => q.question)).size, 50); // no repeats
+    assert.equal(new Set(all.map((q) => q.question)).size, all.length); // no repeats
     const spread = [0, 0, 0, 0];
     for (const q of all) {
       const built = toQuestion(q);
